@@ -1,0 +1,20 @@
+[package]
+name = "muse-ops"
+version = "0.1.0"
+edition = "2021"
+description = "Operational helper binary for Haribote Muse (thread watcher, service watcher, tailnet forwarder)"
+license = "MIT"
+
+[[bin]]
+name = "muse-ops"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+
+[profile.release]
+lto = "thin"
+strip = true

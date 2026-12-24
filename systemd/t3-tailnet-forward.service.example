@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=-%h/.config/t3-tailnet-forward.env
-ExecStart=/usr/bin/python3 %h/.local/bin/t3-tailnet-forward.py
+ExecStart=%h/.local/bin/muse-ops tailnet-forward
 Restart=always
 RestartSec=2
 
@@ -19,6 +19,7 @@ WantedBy=default.target
 # FORWARD_TARGET_HOST=127.0.0.1
 #
 # install:
-#   cp scripts/t3_tailnet_forward.py ~/.local/bin/t3-tailnet-forward.py
+#   cargo build --release
+#   install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
 #   cp systemd/t3-tailnet-forward.service.example ~/.config/systemd/user/t3-tailnet-forward.service
 #   systemctl --user daemon-reload && systemctl --user enable --now t3-tailnet-forward.service

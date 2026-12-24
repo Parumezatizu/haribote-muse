@@ -44,8 +44,8 @@
 
 ## 監視
 
-- **スレッド完了 watcher**: `scripts/t3_thread_watch.py` を Hermes cron（no-agent, 5分毎）で実行。`completed` / `failed` / `cancelled` / `interrupted` / `rolled_back` で終了通知を1回出し、自分のジョブを pause する。
-- **サービス死活監視**: `scripts/t3_service_watch.py`。`t3code.service` の active と `http://127.0.0.1:3773/` を確認し、ダウン/復旧時のみ通知。
+- **スレッド完了 watcher**: Rust バイナリ `muse-ops thread-watch`（Hermes cron からは `scripts/muse-ops-thread-watch.sh` 経由）を Hermes cron（no-agent, 5分毎）で実行。`completed` / `failed` / `cancelled` / `interrupted` / `rolled_back` で終了通知を1回出し、自分のジョブを pause する。
+- **サービス死活監視**: `muse-ops service-watch`（Hermes cron からは `scripts/muse-ops-service-watch.sh` 経由）。`t3code.service` の active と `http://127.0.0.1:3773/` を確認し、ダウン/復旧時のみ通知。
 - **注意**: スレッドが `waiting` でも `waitingForInput` / `pendingRequestCount > 0` の場合は承認待ちであり完了ではない。watcher はこの状態では通知しない。
 
 ## 記憶の責務分界（合意済み）

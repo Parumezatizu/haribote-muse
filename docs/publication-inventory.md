@@ -44,7 +44,7 @@
 
 ### 新repo候補（公開可にするもの / 要sanitize）
 - `~/.hermes/scripts/` の運用スクリプトを**汎用テンプレート化**したもの
-  - T3完了通知 watcher（`watch_thread.py` の汎用版）
+  - T3完了通知 watcher（`muse-ops thread-watch`）
   - T3サービス監視（systemd/HTTP死活、ダウン/復旧のみ通知）
   - LAN/Tailscale限定のforwarder（ポート/IPは設定値・環境変数化）
   - 記憶デーモン連携手順
@@ -82,7 +82,7 @@
   - `fuwarig nwe`（旧スレッド）: 完了通知済み・job `8d62eb359660` はpaused
   - `OpenRig 編集機能一覧・AI/人間操作分担設計`（Carbon, running）: watcher job `c4d4c87bfc9d` が5分毎に監視、完了時にDiscordへ1回通知して自動pause
 - サービス死活の常時監視:
-  - 新規に `t3_service_watch.py` + Hermes cron（5分毎・no-agent）を追加
+  - 新規に `muse-ops service-watch` + Hermes cron（5分毎・no-agent）を追加
   - `t3code.service` の active と `http://127.0.0.1:3773/` を確認し、**ダウン/復旧時のみ通知**（平常は無通知）
   - 監視スクリプトは公開用にはホスト名・ポートを環境変数化して再利用可能
 

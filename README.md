@@ -15,41 +15,81 @@ Hermes Agent を Discord 窓口にし、T3 Code にリポジトリ作業を委�
 - **入口**: Discord DM → Hermes Gateway（受付・即答・タスク振り分け・承認仲介）
 - **実行**: T3 Code threads（リポジトリ作業） / Hermes delegate_task（非開発タスク）
 - **記憶**: babelea-consolidated（Tier 1 SSOT / Tier 2 episodes / Tier 3 thread history）。個人の好みは Hermes 内蔵メモリのみ
-- **監視**: T3 Code スレッド完了 watcher、T3 Code サービス死活監視（Hermes cron, no-agent）
+- **監視・中継**: Rust バイナリ `muse-ops`（thread-watch / service-watch / tailnet-forward）
 - **外部公開なし**: daemon は loopback、遠隔アクセスは Tailscale 限定（詳細は `docs/architecture.md`）
 
 ## ディレクトリ
 
 ```
-docs/architecture.md                 全体アーキテクチャ
-docs/publication-inventory.md        公開化に向けた棚卸し（作業用）
-scripts/t3_thread_watch.py           T3 Code スレッド完了通知（汎用版）
-scripts/t3_service_watch.py          T3 Code サービス死活監視
-scripts/t3_tailnet_forward.py        Tailscale限定 TCP forwarder テンプレート
+Cargo.toml / Cargo.lock              Rust crate（バイナリ名 muse-ops）
+src/                                 Rust 実装
+tests/cli.rs                         結合テスト
+scripts/muse-ops-thread-watch.sh     Hermes cron 用の薄いラッパー
+scripts/muse-ops-service-watch.sh    Hermes cron 用の薄いラッパー
 systemd/*.service.example            systemd user unit 例
 config/.env.example                  環境変数の名前だけのサンプル
+docs/architecture.md                 全体アーキテクチャ
+docs/publication-inventory.md        公開化に向けた棚卸し（作業用）
 skills/                              Muse で使っている自作/改変スキル
 ```
 
-## スクリプトの使い方（概要）
+## ビルドと配置
 
-### T3 Code スレッド完了 watcher（Hermes cron）
+```bash
+cargo test
+cargo build --release
+install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
+```
+
+## サブコマンド
+
+### `muse-ops thread-watch`
+
+T3 Code の1スレッドを監視し、終了時のみ最終応答とリンクを1回出力します。
+
+- 環境変数: `THREAD_ID`（必須）、`JOB_ID`（任意、通知後に `hermes cron pause`）、`T3_BIN`（任意）、`HERMES_BIN`（任意）、`STATE_DIR`（既定 `~/.hermes/cache`）
+- 実行中・承認待ち（`pendingRequestCount > 0` / `waitingForInput`）・一時的なCLI異常時は無出力で exit 0
+- `completed|failed|cancelled|interrupted|rolled_back` で終了通知し、`t3_watch_done_<THREAD_ID>.marker` により重複を防止
+
+Hermes cron の `--script` は `.sh/.bash` 以外をPythonとして実行するため、ラッパーを使います。
 
 ```bash
 THREAD_ID=<thread-id> JOB_ID=<cron-job-id> \
 STATE_DIR=~/.hermes/cache \
-python3 scripts/t3_thread_watch.py
+scripts/muse-ops-thread-watch.sh
 ```
 
-Hermes cron の `--no-agent --script` で5分毎に実行し、実行中は無出力、終了時のみ最終応答とリンクを出力して自分をpauseします。詳細は `scripts/t3_thread_watch.py` の先頭コメントを参照。
+バイナリは環境変数 `MUSE_OPS_BIN` で上書き可能（既定 `~/.local/bin/muse-ops`）。cron 登録例:
 
-### T3 Code サービス監視
+```bash
+hermes cron create "every 5m" --name "t3-watch-<name>" --no-agent \
+  --script muse-ops-thread-watch.sh --deliver discord:<chat_id> \
+  --no-wrap-response --catch-up off --repeat 288
+```
 
-`scripts/t3_service_watch.py` を5分毎の Hermes cron（`--no-agent`）で実行。平常時は無出力、ダウン/復旧時のみ通知します。
+### `muse-ops service-watch`
 
-### Tailnet限定 forwarder
+T3 Code サービスの死活を監視し、平常時は無出力、ダウン時/復旧時のみ通知します。
 
-`FORWARD_LISTEN_HOSTS`（カンマ区切りのTailscale IP/アドレス）、`FORWARD_PORTS`（既定 `3773,18796`）、`FORWARD_TARGET_HOST`（既定 `127.0.0.1`）を環境変数で指定。`systemd/t3-tailnet-forward.service.example` を参照。
+- 環境変数: `T3_SERVICE_NAME`（既定 `t3code.service`）、`T3_HEALTH_URL`（既定 `http://127.0.0.1:3773/`）、`STATE_PATH`（既定 `~/.hermes/cache/t3_service_watch_state.json`）
+- `systemctl --user is-active <service>` と HTTP GET の両方が正常なら healthy
+- 状態は JSON ファイルに保存
+
+```bash
+scripts/muse-ops-service-watch.sh
+```
+
+### `muse-ops tailnet-forward`
+
+指定した listen address だけに bind し、TCP を双方向中継します。LAN には bind しません。
+
+- 環境変数: `FORWARD_LISTEN_HOSTS`（カンマ区切り、必須）、`FORWARD_PORTS`（既定 `3773,18796`）、`FORWARD_TARGET_HOST`（既定 `127.0.0.1`）
+- `systemd/t3-tailnet-forward.service.example` を参照（Rust バイナリを直接 exec）
+
+```bash
+FORWARD_LISTEN_HOSTS=<tailscale-ipv4>,<tailscale-ipv6> \
+  ~/.local/bin/muse-ops tailnet-forward
+```
 
 ## 関連リポジトリ（既存の公開repo）
 
