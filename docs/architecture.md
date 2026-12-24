@@ -1,9 +1,8 @@
-# ハリボテMuse アーキテクチャ
+# Haribote Muse アーキテクチャ
 
-## 概念の境界
+## スコープ
 
-- **ハリボテMuse（このリポジトリ）**: 常駐エージェントを運用するためのオーケストレーション・監視・記憶連携・アクセス制御の層。
-- **外部プロダクト（例: アバター生成ツール等）**: 別リポジトリで管理し、この運用スタックには含めない。
+このリポジトリは、Hermes Agent と T3 Code を連携させて常駐運用するための運用補助層（オーケストレーション手順、スレッド/サービス監視、閉域網中継、Discord プロフィール同期、systemd テンプレート）を提供します。
 
 ## 層構造
 
@@ -21,11 +20,11 @@
               ▼
        完了 watcher / サービス監視（Hermes cron, no-agent）
 
-  記憶（任意構成例: babelea-consolidated）
+  記憶（任意構成例: babelea-memory-consolidator）
     Tier 1 SSOT（合意済み決定・環境仕様）
     Tier 2 episodes（整理済み履歴）
     Tier 3 thread history（生ログ）
-  個人の好み・口調のみ Hermes 内蔵メモリ（MEMORY.md / USER.md）
+  エージェント固有の対話設定は Hermes 内蔵メモリ（MEMORY.md / USER.md）
 ```
 
 ## 担当分界
@@ -42,16 +41,17 @@
 - ブラウザ側 UI が直接別ポートを見る構成（例: 記憶パネル）は、必要なポートだけ `muse-ops tailnet-forward` で閉域網 IP 限定中継する。
 - Discord の許可ユーザーは表示名ではなく数値 ID で固定する。
 
-## 監視
+## 監視と状態同期
 
-- **スレッド完了 watcher**: Rust バイナリ `muse-ops thread-watch`（Hermes cron からは `scripts/muse-ops-thread-watch.sh` 経由）を定期実行（例: no-agent, 5 分毎）。`completed` / `failed` / `cancelled` / `interrupted` / `rolled_back` で終了通知を 1 回出し、`JOB_ID` 指定時は自分のジョブを pause する。
+- **スレッド完了 watcher**: Rust バイナリ `muse-ops thread-watch`（Hermes cron からは `scripts/muse-ops-thread-watch.sh` 経由）を定期実行（既定: `every 1m`, `--repeat 1440`, no-agent）。`completed` / `failed` / `cancelled` / `interrupted` / `rolled_back` で終了通知を 1 回出し、`JOB_ID` 指定時は自分のジョブを pause する。`plugins/t3-thread-watch/` を有効化すると、`t3_thread_launch` / `t3_thread_send` の直後に `muse-ops thread-watch-ensure` が自動実行される。
 - **サービス死活監視**: `muse-ops service-watch`（Hermes cron からは `scripts/muse-ops-service-watch.sh` 経由）。`T3_SERVICE_NAME`（既定 `t3code.service`）の `systemctl --user is-active` と `T3_HEALTH_URL`（既定 `http://127.0.0.1:3773/`）を確認し、ダウン/復旧時のみ通知。
+- **Discord プロフィール同期**: `muse-ops discord-profile` が最新のアクティブセッション情報と任意の usage API をもとに Bot の application description を冪等更新する。`hooks/discord-profile-sync/` で応答完了・モデル変更時に即時更新し、`scripts/muse-ops-discord-profile-usage.sh` で usage を定期更新する。
 - **注意**: スレッドが `waiting` でも `waitingForInput` / `pendingRequestCount > 0` の場合は承認待ちであり完了ではない。watcher はこの状態では通知しない。
 
 ## 記憶の責務分界（運用例）
 
 - 共有したい確定事項（環境・設計決定・再発防止策）は外部の長期記憶（Tier 1 SSOT 等）に 1 本化する。
-- エージェント個人の好み・口調・立ち回りは Hermes 内蔵メモリのみ。
+- エージェント固有の対話設定や個別メモリは Hermes 内蔵メモリに留める。
 - 作業中の一時メモは永続化しない。
 - 内蔵メモリから外部長期記憶への一括エクスポートはしない。
 

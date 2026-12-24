@@ -2,7 +2,7 @@
 name = "muse-ops"
 version = "0.1.0"
 edition = "2021"
-description = "Operational helper binary for Haribote Muse (thread watcher, service watcher, tailnet forwarder)"
+description = "Operational helper binary for Haribote Muse (thread watcher, service watcher, tailnet forwarder, Discord profile sync)"
 license = "MIT"
 
 [[bin]]

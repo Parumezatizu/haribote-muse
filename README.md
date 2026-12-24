@@ -1,8 +1,6 @@
-# Haribote Muse (ハリボテMuse) — Muse 運用スタック
+# Haribote Muse
 
-Hermes Agent を窓口にし、T3 Code にリポジトリ作業を委託し、長期記憶デーモン（例: `babelea-memory-consolidator`）と組み合わせて常駐エージェントとして運用するための**汎用運用スタック**です。
-
-> **OpenRig は別概念・別リポジトリ**です。このリポジトリには含めません。
+Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進捗監視・死活監視・閉域網ポート転送・Discord Bot プロフィール同期を行うための運用ツール群です。任意の長期記憶デーモン（例: `babelea-memory-consolidator`）と組み合わせた常駐運用にも対応します。
 
 ## 前提条件（固定前提と環境要件）
 
@@ -19,8 +17,8 @@ Hermes Agent を窓口にし、T3 Code にリポジトリ作業を委託し、�
 
 - **入口**: Discord DM → Hermes Gateway（受付・即答・タスク振り分け・承認仲介）
 - **実行**: T3 Code threads（リポジトリ作業） / Hermes `delegate_task`（非開発タスク）
-- **記憶（任意）**: `babelea-consolidated` 等（Tier 1 SSOT / Tier 2 episodes / Tier 3 thread history）。個人の好みは Hermes 内蔵メモリのみ
-- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `service-watch` / `tailnet-forward` / `discord-profile`）
+- **記憶（任意）**: `babelea-memory-consolidator` 等の外部長期記憶デーモン（Tier 1 SSOT / Tier 2 episodes / Tier 3 thread history）。エージェント固有の対話設定は Hermes 内蔵メモリに分離
+- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `service-watch` / `tailnet-forward` / `discord-profile`）
 - **外部公開なし**: daemon は loopback、遠隔アクセスは Tailscale 等の閉域網限定（詳細は `docs/architecture.md`）
 
 ## ディレクトリ
@@ -40,8 +38,6 @@ config/.env.example                        環境変数の名前だけのサン�
 docs/architecture.md                       全体アーキテクチャ
 skills/                                    Hermes 用スキル
 ```
-
-> `docs/internal/publication-inventory.md` は作成元の作業メモ（非公開想定）です。公開リポジトリへ出す際は除外してください。
 
 ## ビルドと配置
 
@@ -112,7 +108,7 @@ hermes cron create "every 1m" --name "t3-watch-<name>" --no-agent \
 
 ### `muse-ops thread-watch-ensure`（自動ウォッチャー登録・再アーム）
 
-指定した T3 Code スレッドに対する 1 分毎の Hermes cron ウォッチャーを冪等に作成・更新・再アームします。`plugins/t3-thread-watch/` を `~/.hermes/plugins/t3-thread-watch/` へ配置して `hermes plugins enable t3-thread-watch` を実行すると、Muse からの `t3_thread_launch` / `t3_thread_send` の直後に `post_tool_call` フック経由で自動実行されます。
+指定した T3 Code スレッドに対する 1 分毎の Hermes cron ウォッチャーを冪等に作成・更新・再アームします。`plugins/t3-thread-watch/` を `~/.hermes/plugins/t3-thread-watch/` へ配置して `hermes plugins enable t3-thread-watch` を実行すると、Hermes からの `t3_thread_launch` / `t3_thread_send` の直後に `post_tool_call` フック経由で自動実行されます。
 
 | 環境変数 | CLI 引数 | 必須/任意 | 既定値 | 説明 |
 |---|---|---|---|---|
@@ -198,17 +194,18 @@ hermes cron create "every 1m" --name "muse-discord-profile-usage" --no-agent \
   --script muse-ops-discord-profile-usage.sh --no-wrap-response --catch-up off
 ```
 
-## 関連リポジトリ（例）
+## 関連リポジトリ
 
 - https://github.com/Parumezatizu/babelea-memory-consolidator
 - https://github.com/Parumezatizu/t3code-memory-plugin
-- https://github.com/Parumezatizu/t3code-quota-plugin
-- https://github.com/Parumezatizu/t3code-subagent-roster
-- https://github.com/Parumezatizu/t3code-unbound
 
-## 含めないもの（private/local に残すもの）
+## セキュリティと非公開対象
 
-`.env` の実値、`config.yaml`、個人メモリ（`MEMORY.md` / `USER.md`）、長期記憶ストア・履歴、T3 の認証データ、会話ログ・キャッシュ、Tailscale IP・マシン名・Discord ID・個人パス、権利不明の生成アセット。
+以下のローカル設定・機密データはリポジトリに含めず、各ホストのローカルファイル（`.env` は `chmod 600`）で管理してください。
+
+- 各種トークン・API キー（`.env` 実値、T3 Code 認証データ）
+- ホスト固有設定（`config.yaml`、Tailscale IP、ホスト名、Discord ユーザー ID）
+- セッション履歴・キャッシュ・長期記憶ストア・個人メモリ（`MEMORY.md` / `USER.md`）
 
 ## ライセンス
 

@@ -1,6 +1,6 @@
 name: t3-thread-watch
 version: "0.1.0"
-description: "Automatically ensure a 1-minute Hermes cron watcher whenever Muse launches or sends to a T3 Code thread."
+description: "Automatically ensure a 1-minute Hermes cron watcher whenever Hermes launches or sends to a T3 Code thread."
 author: "Haribote Muse"
 provides_hooks:
   - post_tool_call
