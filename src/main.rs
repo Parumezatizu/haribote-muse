@@ -1,3 +1,4 @@
+mod discord_profile;
 mod service_watch;
 mod tailnet_forward;
 mod thread_watch;
@@ -28,6 +29,13 @@ enum Commands {
     /// Tailnet-only TCP forwarder to loopback
     #[command(name = "tailnet-forward")]
     TailnetForward,
+    /// Update the Discord bot application description from the latest Hermes session
+    #[command(name = "discord-profile")]
+    DiscordProfile {
+        /// Print the generated description and data sources without PATCHing Discord
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[tokio::main]
@@ -37,6 +45,7 @@ async fn main() -> ExitCode {
         Commands::ThreadWatch => thread_watch::run(),
         Commands::ServiceWatch => service_watch::run(),
         Commands::TailnetForward => tailnet_forward::run().await,
+        Commands::DiscordProfile { dry_run } => discord_profile::run(dry_run),
     };
     ExitCode::from(code as u8)
 }

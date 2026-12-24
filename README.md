@@ -26,6 +26,7 @@ src/                                 Rust 実装
 tests/cli.rs                         結合テスト
 scripts/muse-ops-thread-watch.sh     Hermes cron 用の薄いラッパー
 scripts/muse-ops-service-watch.sh    Hermes cron 用の薄いラッパー
+scripts/muse-ops-discord-profile.sh  Hermes cron 用の薄いラッパー
 systemd/*.service.example            systemd user unit 例
 config/.env.example                  環境変数の名前だけのサンプル
 docs/architecture.md                 全体アーキテクチャ
@@ -89,6 +90,30 @@ scripts/muse-ops-service-watch.sh
 ```bash
 FORWARD_LISTEN_HOSTS=<tailscale-ipv4>,<tailscale-ipv6> \
   ~/.local/bin/muse-ops tailnet-forward
+```
+
+### `muse-ops discord-profile`
+
+最新の active Discord セッションと OpenCode Go usage から Discord Bot「Muse」のプロフィール（application description）を生成し、前回から変化がある場合だけ `PATCH /applications/@me` します。
+
+- 表示内容（400文字以内に安全に切り詰め）:
+  - モデルと effort（`config.yaml` の `agent.reasoning_overrides` → `agent.reasoning_effort` の順で解決）
+  - 現在のコンテキスト使用量（`state.db` の最新 Discord セッション、`model_config._usage_anchor` とメッセージ差分から算出）
+  - OpenCode Go usage（5h / 週 / 月。取得失敗時は状態ファイルの古いキャッシュを使用、無ければ行を省略）
+- 環境変数: `HERMES_HOME`、`HERMES_STATE_DB`、`HERMES_CONFIG_PATH`、`HERMES_ENV_PATH`、`DISCORD_PROFILE_STATE_PATH`（既定 `$HERMES_HOME/cache/discord_profile_state.json`）、`DISCORD_API_BASE`（既定 `https://discord.com/api/v10`）、`OPENCODE_USAGE_URL`、`OPENCODE_GO_API_KEY` / `DISCORD_BOT_TOKEN`（env または `$HERMES_HOME/.env`）
+- `--dry-run`: Discord へ送らず、生成した description とデータ元を出力
+- 変化なしなら PATCH しません。API 失敗・429 は秘密情報を出さずに stderr へエラーを出して exit 1
+
+```bash
+# 確認のみ
+~/.local/bin/muse-ops discord-profile --dry-run
+
+# 更新（Hermes cron からは薄いラッパー経由）
+~/.local/bin/muse-ops discord-profile
+
+# Hermes cron 登録例（live 設定は手動で追加）
+hermes cron create "every 5m" --name "discord-profile" --no-agent \
+  --script muse-ops-discord-profile.sh --no-wrap-response --catch-up off
 ```
 
 ## 関連リポジトリ（既存の公開repo）

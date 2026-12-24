@@ -39,6 +39,7 @@ fn help_works_for_root_and_subcommands() {
         vec!["thread-watch", "--help"],
         vec!["service-watch", "--help"],
         vec!["tailnet-forward", "--help"],
+        vec!["discord-profile", "--help"],
     ] {
         let out = Command::new(bin()).args(&args).output().unwrap();
         assert!(out.status.success(), "args={args:?}");
