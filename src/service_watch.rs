@@ -3,11 +3,38 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use clap::Args as ClapArgs;
 use serde::Serialize;
 
 use crate::util::{
-    create_parent_dir, expand_tilde, now_iso8601, run_command_timeout,
+    create_parent_dir, expand_tilde, hermes_home, nonempty_env, now_iso8601, run_command_timeout,
 };
+
+const DEFAULT_SERVICE_NAME: &str = "t3code.service";
+const DEFAULT_HEALTH_URL: &str = "http://127.0.0.1:3773/";
+const DEFAULT_SYSTEMCTL_BIN: &str = "systemctl";
+
+#[derive(ClapArgs, Debug, Default, Clone)]
+pub struct Args {
+    /// systemd user service name to monitor (overrides T3_SERVICE_NAME)
+    #[arg(long)]
+    pub service_name: Option<String>,
+    /// HTTP/HTTPS health check URL (overrides T3_HEALTH_URL)
+    #[arg(long)]
+    pub health_url: Option<String>,
+    /// State JSON file path (overrides STATE_PATH)
+    #[arg(long)]
+    pub state_path: Option<String>,
+    /// Directory for default state JSON file when STATE_PATH is unset (overrides STATE_DIR)
+    #[arg(long)]
+    pub state_dir: Option<String>,
+    /// Hermes home directory used for default state path (overrides HERMES_HOME)
+    #[arg(long)]
+    pub hermes_home: Option<String>,
+    /// Path or command name for systemctl (overrides SYSTEMCTL_BIN)
+    #[arg(long)]
+    pub systemctl_bin: Option<String>,
+}
 
 #[derive(Serialize)]
 struct WatchState {
@@ -19,6 +46,27 @@ struct WatchState {
 }
 
 fn check_http(url: &str, timeout: Duration) -> (bool, String) {
+    if url.starts_with("https://") {
+        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        return match agent.get(url).set("User-Agent", "muse-ops").call() {
+            Ok(resp) => {
+                let code = resp.status();
+                if (200..400).contains(&code) {
+                    (true, format!("HTTP {code}"))
+                } else {
+                    (false, "HTTP error: HTTPError".to_string())
+                }
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                if (200..400).contains(&code) {
+                    (true, format!("HTTP {code}"))
+                } else {
+                    (false, "HTTP error: HTTPError".to_string())
+                }
+            }
+            Err(ureq::Error::Transport(_)) => (false, "HTTP error: URLError".to_string()),
+        };
+    }
     match http_get_status(url, timeout) {
         Ok(code) => {
             let ok = (200..400).contains(&code);
@@ -29,6 +77,25 @@ fn check_http(url: &str, timeout: Duration) -> (bool, String) {
             }
         }
         Err(_) => (false, "HTTP error: URLError".to_string()),
+    }
+}
+
+fn extract_url_port(url: &str) -> Option<u16> {
+    let (default_port, rest) = if let Some(r) = url.strip_prefix("http://") {
+        (80, r)
+    } else if let Some(r) = url.strip_prefix("https://") {
+        (443, r)
+    } else {
+        return None;
+    };
+    let authority = match rest.find('/') {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    match split_authority(authority) {
+        Ok((_, 80)) if default_port == 443 && !authority.ends_with(":80") => Some(443),
+        Ok((_, port)) => Some(port),
+        Err(_) => None,
     }
 }
 
@@ -108,9 +175,9 @@ fn split_authority(authority: &str) -> Result<(String, u16), String> {
     }
 }
 
-fn check_service(service_name: &str) -> (bool, String, String) {
+fn check_service(systemctl_bin: &str, service_name: &str, health_url: &str) -> (bool, String, String) {
     let service = match run_command_timeout(
-        "systemctl",
+        systemctl_bin,
         &["--user", "is-active", service_name],
         Duration::from_secs(10),
     ) {
@@ -124,10 +191,7 @@ fn check_service(service_name: &str) -> (bool, String, String) {
         }
         Err(err) => format!("check-error: {err}"),
     };
-    let (http_ok, http) = check_http(
-        &std::env::var("T3_HEALTH_URL").unwrap_or_else(|_| "http://127.0.0.1:3773/".to_string()),
-        Duration::from_secs(4),
-    );
+    let (http_ok, http) = check_http(health_url, Duration::from_secs(4));
     let healthy = service == "active" && http_ok;
     (healthy, service, http)
 }
@@ -157,15 +221,46 @@ fn write_state(
     }
 }
 
-pub fn run() -> i32 {
-    let state_path = expand_tilde(
-        &std::env::var("STATE_PATH")
-            .unwrap_or_else(|_| "~/.hermes/cache/t3_service_watch_state.json".to_string()),
-    );
-    let service_name = std::env::var("T3_SERVICE_NAME")
-        .unwrap_or_else(|_| "t3code.service".to_string());
+pub fn run(args: &Args) -> i32 {
+    let state_path = args
+        .state_path
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(expand_tilde)
+        .or_else(|| nonempty_env("STATE_PATH").map(|v| expand_tilde(&v)))
+        .unwrap_or_else(|| {
+            let state_dir = args
+                .state_dir
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .map(expand_tilde)
+                .or_else(|| nonempty_env("STATE_DIR").map(|v| expand_tilde(&v)))
+                .unwrap_or_else(|| hermes_home(args.hermes_home.as_deref()).join("cache"));
+            state_dir.join("t3_service_watch_state.json")
+        });
+    let service_name = args
+        .service_name
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| nonempty_env("T3_SERVICE_NAME"))
+        .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_string());
+    let health_url = args
+        .health_url
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| nonempty_env("T3_HEALTH_URL"))
+        .unwrap_or_else(|| DEFAULT_HEALTH_URL.to_string());
+    let systemctl_bin = args
+        .systemctl_bin
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_tilde(v).to_string_lossy().into_owned())
+        .or_else(|| nonempty_env("SYSTEMCTL_BIN").map(|v| expand_tilde(&v).to_string_lossy().into_owned()))
+        .unwrap_or_else(|| DEFAULT_SYSTEMCTL_BIN.to_string());
 
-    let (healthy, service, http) = check_service(&service_name);
+    let (healthy, service, http) = check_service(&systemctl_bin, &service_name, &health_url);
     let prev = read_state(&state_path);
     let prev_healthy = prev
         .as_ref()
@@ -184,9 +279,10 @@ pub fn run() -> i32 {
     if prev_healthy != Some(false) {
         println!("⚠️ T3 Code がダウンしています");
         println!("service={service} / {http}");
-        println!(
-            "確認: systemctl --user status {service_name} / ss -ltnp | grep 3773"
-        );
+        let port_hint = extract_url_port(&health_url)
+            .map(|p| format!(" / ss -ltnp | grep {p}"))
+            .unwrap_or_default();
+        println!("確認: systemctl --user status {service_name}{port_hint}");
     }
     0
 }

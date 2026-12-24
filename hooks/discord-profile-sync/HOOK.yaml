@@ -1,0 +1,7 @@
+name: discord-profile-sync
+description: "Sync Discord bot application description on turn completion (ctx) and model/reasoning changes."
+events:
+  - gateway:startup
+  - agent:end
+  - command:model
+  - command:reasoning

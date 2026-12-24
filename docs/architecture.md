@@ -1,15 +1,15 @@
-# ハリボテMuse アーキテクチャ（作業メモ）
+# ハリボテMuse アーキテクチャ
 
 ## 概念の境界
 
 - **ハリボテMuse（このリポジトリ）**: 常駐エージェントを運用するためのオーケストレーション・監視・記憶連携・アクセス制御の層。
-- **OpenRig**: 立ち絵からアバターを生成・編集する別プロダクト。別リポジトリで管理する。
+- **外部プロダクト（例: アバター生成ツール等）**: 別リポジトリで管理し、この運用スタックには含めない。
 
 ## 層構造
 
 ```
                      ┌──────────────────────────────┐
-  Discord DM ──────▶ │ Hermes Gateway（Muse 窓口）  │
+  Discord DM ──────▶ │ Hermes Gateway（受付窓口）    │
                      │ 受付・即答・承認・振り分け    │
                      └─────────────┬────────────────┘
                                    │
@@ -21,7 +21,7 @@
               ▼
        完了 watcher / サービス監視（Hermes cron, no-agent）
 
-  記憶: babelea-consolidated
+  記憶（任意構成例: babelea-consolidated）
     Tier 1 SSOT（合意済み決定・環境仕様）
     Tier 2 episodes（整理済み履歴）
     Tier 3 thread history（生ログ）
@@ -30,33 +30,34 @@
 
 ## 担当分界
 
-- **Hermes/Muse**: 受け付け、即答、タスクの切り分け、T3 への委託、進捗監視、成果物の実物確認、承認仲介、最終報告。リポジトリの直接編集はしない。
+- **Hermes（窓口エージェント）**: 受け付け、即答、タスクの切り分け、T3 への委託、進捗監視、成果物の実物確認、承認仲介、最終報告。リポジトリの直接編集はしない。
 - **T3 Code**: リポジトリの編集・ビルド・テスト・レビュー。委託時は自己完結したブリーフを渡す。
-- **完了報告の検証**: T3 の完了メッセージは自己申告として扱い、主張されたパス・バイナリ・テスト件数・git状態を実物で確認してからユーザーに報告する。
+- **完了報告の検証**: T3 の完了メッセージは自己申告として扱い、主張されたパス・バイナリ・テスト件数・git 状態を実物で確認してからユーザーに報告する。
 
 ## セキュリティ / アクセス
 
-- 認証情報は `.env` など権限600のローカルファイルにのみ置き、gitには入れない。
-- ローカル常駐サービスは 127.0.0.1 バインドを基本とする。
-- 遠隔アクセスは Tailscale 経由のみ。LAN 公開はしない。
-- ブラウザ側UIが直接別ポートを見る構成（例: 記憶パネル）は、必要なポートだけ Tailscale 限定 forwarder で中継する。
-- Discord の許可ユーザーは表示名ではなく数値IDで固定する。
+- 認証情報は `.env` など権限 600 のローカルファイルにのみ置き、git には入れない。
+- ローカル常駐サービスは `127.0.0.1` バインドを基本とする。
+- 遠隔アクセスは Tailscale 等の閉域網経由のみ。LAN 公開はしない。
+- ブラウザ側 UI が直接別ポートを見る構成（例: 記憶パネル）は、必要なポートだけ `muse-ops tailnet-forward` で閉域網 IP 限定中継する。
+- Discord の許可ユーザーは表示名ではなく数値 ID で固定する。
 
 ## 監視
 
-- **スレッド完了 watcher**: Rust バイナリ `muse-ops thread-watch`（Hermes cron からは `scripts/muse-ops-thread-watch.sh` 経由）を Hermes cron（no-agent, 5分毎）で実行。`completed` / `failed` / `cancelled` / `interrupted` / `rolled_back` で終了通知を1回出し、自分のジョブを pause する。
-- **サービス死活監視**: `muse-ops service-watch`（Hermes cron からは `scripts/muse-ops-service-watch.sh` 経由）。`t3code.service` の active と `http://127.0.0.1:3773/` を確認し、ダウン/復旧時のみ通知。
+- **スレッド完了 watcher**: Rust バイナリ `muse-ops thread-watch`（Hermes cron からは `scripts/muse-ops-thread-watch.sh` 経由）を定期実行（例: no-agent, 5 分毎）。`completed` / `failed` / `cancelled` / `interrupted` / `rolled_back` で終了通知を 1 回出し、`JOB_ID` 指定時は自分のジョブを pause する。
+- **サービス死活監視**: `muse-ops service-watch`（Hermes cron からは `scripts/muse-ops-service-watch.sh` 経由）。`T3_SERVICE_NAME`（既定 `t3code.service`）の `systemctl --user is-active` と `T3_HEALTH_URL`（既定 `http://127.0.0.1:3773/`）を確認し、ダウン/復旧時のみ通知。
 - **注意**: スレッドが `waiting` でも `waitingForInput` / `pendingRequestCount > 0` の場合は承認待ちであり完了ではない。watcher はこの状態では通知しない。
 
-## 記憶の責務分界（合意済み）
+## 記憶の責務分界（運用例）
 
-- 共有したい確定事項（環境・設計決定・再発防止策）は babelea Tier 1 SSOT に1本化する。
-- Muse 個人の好み・口調・立ち回りは Hermes 内蔵メモリのみ。
+- 共有したい確定事項（環境・設計決定・再発防止策）は外部の長期記憶（Tier 1 SSOT 等）に 1 本化する。
+- エージェント個人の好み・口調・立ち回りは Hermes 内蔵メモリのみ。
 - 作業中の一時メモは永続化しない。
-- 内蔵メモリから babelea への一括エクスポートはしない。
+- 内蔵メモリから外部長期記憶への一括エクスポートはしない。
 
-## モデル運用メモ
+## モデル運用ガイドライン（一般則）
 
-- T3 Code 作業はタスクに応じてモデルを明示指定する（DeepSeek 指定時は thinking/effort を上げない）。
-- Gemini task 系（pi 経由）と Antigravity は別枠クォータ。Carbon は消費が速く、Helium/Neon と同じ枠を共有するため、長時間のオーケストレーションには注意する。
-- 設計・調査タスクでは、メインエージェントはオーケストレーションに専念し、ワーカーへ明示的にモデルを指定して委任する。
+- T3 Code 作業はタスクの重さ・コスト・クォータに応じてモデルを明示指定する（`orchestrator_capabilities` で利用可能な provider/model を確認）。
+- 推論モデルや thinking/effort オプションはモデル特性に合わせて指定し、過剰な思考コストを避ける。
+- 設計・調査タスクでは、メインエージェントはオーケストレーションに専念し、ワーカーへ明示的にモデルと完了条件を指定して委任する。
+- クォータ共有のあるプロバイダ群を使う場合は、長時間オーケストレーションとワーカーで別枠モデルを使い分ける。

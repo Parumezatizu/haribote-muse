@@ -3,60 +3,147 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use clap::{Args as ClapArgs, ValueEnum};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::util::{create_parent_dir, expand_tilde, now_iso8601};
+use crate::util::{create_parent_dir, expand_tilde, hermes_home, nonempty_env, now_iso8601};
 
 const MAX_DESCRIPTION_CHARS: usize = 400;
 const DEFAULT_DISCORD_API_BASE: &str = "https://discord.com/api/v10";
+const DEFAULT_DISCORD_USER_AGENT: &str =
+    "DiscordBot (https://github.com/Parumezatizu/haribote-muse, 0.1)";
 const DEFAULT_OPENCODE_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 const DEFAULT_CONTEXT_LENGTH_FALLBACK: u64 = 256_000;
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshMode {
+    Usage,
+    Ctx,
+    Model,
+    All,
+}
+
+impl RefreshMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Usage => "usage",
+            Self::Ctx => "ctx",
+            Self::Model => "model",
+            Self::All => "all",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "usage" => Some(Self::Usage),
+            "ctx" => Some(Self::Ctx),
+            "model" => Some(Self::Model),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+#[derive(ClapArgs, Debug, Default, Clone)]
+pub struct Args {
+    /// Print the generated description and data sources without PATCHing Discord
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Which fields to refresh (overrides DISCORD_PROFILE_REFRESH; default: all)
+    #[arg(long, value_enum)]
+    pub refresh: Option<RefreshMode>,
+    /// Hermes home directory (overrides HERMES_HOME)
+    #[arg(long)]
+    pub hermes_home: Option<String>,
+    /// Path to Hermes SQLite state DB (overrides HERMES_STATE_DB)
+    #[arg(long)]
+    pub state_db: Option<String>,
+    /// Path to Hermes config.yaml (overrides HERMES_CONFIG_PATH)
+    #[arg(long)]
+    pub config_path: Option<String>,
+    /// Path to Hermes sessions.json (overrides HERMES_SESSIONS_JSON)
+    #[arg(long)]
+    pub sessions_json: Option<String>,
+    /// Path to Hermes .env file for secrets fallback (overrides HERMES_ENV_PATH)
+    #[arg(long)]
+    pub env_path: Option<String>,
+    /// Path to discord-profile state cache JSON (overrides DISCORD_PROFILE_STATE_PATH)
+    #[arg(long)]
+    pub state_path: Option<String>,
+    /// Discord API base URL (overrides DISCORD_API_BASE)
+    #[arg(long)]
+    pub discord_api_base: Option<String>,
+    /// Discord API User-Agent header (overrides DISCORD_USER_AGENT)
+    #[arg(long)]
+    pub discord_user_agent: Option<String>,
+    /// OpenCode Go usage endpoint URL (overrides OPENCODE_USAGE_URL)
+    #[arg(long)]
+    pub opencode_usage_url: Option<String>,
+    /// Override model context length in tokens (overrides MUSE_OPS_CONTEXT_LENGTH)
+    #[arg(long)]
+    pub context_length: Option<u64>,
+}
 
 #[derive(Debug, Default, Clone)]
 struct HermesPaths {
     home: PathBuf,
     state_db: PathBuf,
     config_path: PathBuf,
+    sessions_json: PathBuf,
     env_path: PathBuf,
     state_path: PathBuf,
 }
 
 impl HermesPaths {
-    fn from_env() -> Self {
-        let home = expand_tilde(
-            &std::env::var("HERMES_HOME").unwrap_or_else(|_| "~/.hermes".to_string()),
+    fn from_args_and_env(args: &Args) -> Self {
+        let home = hermes_home(args.hermes_home.as_deref());
+        let resolve_path = |cli: Option<&str>, env_name: &str, default: PathBuf| -> PathBuf {
+            cli.filter(|v| !v.is_empty())
+                .map(expand_tilde)
+                .or_else(|| nonempty_env(env_name).map(|v| expand_tilde(&v)))
+                .unwrap_or(default)
+        };
+        let state_db = resolve_path(args.state_db.as_deref(), "HERMES_STATE_DB", home.join("state.db"));
+        let config_path = resolve_path(
+            args.config_path.as_deref(),
+            "HERMES_CONFIG_PATH",
+            home.join("config.yaml"),
         );
-        let state_db = std::env::var("HERMES_STATE_DB")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(|v| expand_tilde(&v))
-            .unwrap_or_else(|| home.join("state.db"));
-        let config_path = std::env::var("HERMES_CONFIG_PATH")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(|v| expand_tilde(&v))
-            .unwrap_or_else(|| home.join("config.yaml"));
-        let env_path = std::env::var("HERMES_ENV_PATH")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(|v| expand_tilde(&v))
-            .unwrap_or_else(|| home.join(".env"));
-        let state_path = std::env::var("DISCORD_PROFILE_STATE_PATH")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(|v| expand_tilde(&v))
-            .unwrap_or_else(|| home.join("cache/discord_profile_state.json"));
+        let sessions_json = resolve_path(
+            args.sessions_json.as_deref(),
+            "HERMES_SESSIONS_JSON",
+            home.join("sessions/sessions.json"),
+        );
+        let env_path = resolve_path(args.env_path.as_deref(), "HERMES_ENV_PATH", home.join(".env"));
+        let state_path = resolve_path(
+            args.state_path.as_deref(),
+            "DISCORD_PROFILE_STATE_PATH",
+            home.join("cache/discord_profile_state.json"),
+        );
         Self {
             home,
             state_db,
             config_path,
+            sessions_json,
             env_path,
             state_path,
         }
     }
+}
+
+fn resolve_refresh_mode(args: &Args) -> Result<RefreshMode, String> {
+    if let Some(mode) = args.refresh {
+        return Ok(mode);
+    }
+    if let Some(raw) = nonempty_env("DISCORD_PROFILE_REFRESH") {
+        return RefreshMode::parse(&raw).ok_or_else(|| {
+            format!("invalid DISCORD_PROFILE_REFRESH value '{raw}' (expected usage|ctx|model|all)")
+        });
+    }
+    Ok(RefreshMode::All)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -76,6 +163,71 @@ struct SessionSnapshot {
     context_max: u64,
     effort: String,
     effort_source: String,
+    model_source: String,
+    session_source: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SessionModelOverride {
+    model: String,
+    provider: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SessionCache {
+    #[serde(default, rename = "sessionId")]
+    session_id: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(default)]
+    effort: String,
+    #[serde(default, rename = "effortSource")]
+    effort_source: String,
+    #[serde(default, rename = "contextUsed")]
+    context_used: u64,
+    #[serde(default, rename = "contextMax")]
+    context_max: u64,
+    #[serde(default, rename = "updatedAt")]
+    updated_at: u64,
+}
+
+impl SessionCache {
+    fn is_usable(&self) -> bool {
+        !self.model.trim().is_empty() && self.context_max > 0
+    }
+
+    fn from_snapshot(snapshot: &SessionSnapshot, updated_at: u64) -> Self {
+        Self {
+            session_id: snapshot.session_id.clone(),
+            model: snapshot.model.clone(),
+            provider: snapshot.provider.clone(),
+            effort: snapshot.effort.clone(),
+            effort_source: snapshot.effort_source.clone(),
+            context_used: snapshot.context_used,
+            context_max: snapshot.context_max,
+            updated_at,
+        }
+    }
+
+    fn to_snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            session_id: self.session_id.clone(),
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+            context_used: self.context_used,
+            context_max: self.context_max,
+            effort: self.effort.clone(),
+            effort_source: if self.effort_source.is_empty() {
+                "sessionCache".to_string()
+            } else {
+                self.effort_source.clone()
+            },
+            model_source: "sessionCache".to_string(),
+            session_source: format!("sessionCache (updatedAt={})", self.updated_at),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -109,8 +261,10 @@ struct ProfileState {
     description: String,
     #[serde(default)]
     hash: String,
-    #[serde(default, rename = "usageCache")]
+    #[serde(default, rename = "usageCache", skip_serializing_if = "Option::is_none")]
     usage_cache: Option<UsageCache>,
+    #[serde(default, rename = "sessionCache", skip_serializing_if = "Option::is_none")]
+    session_cache: Option<SessionCache>,
     #[serde(default, rename = "updatedAt")]
     updated_at: String,
 }
@@ -119,6 +273,7 @@ struct ProfileState {
 struct UsageResult {
     usage: Option<UsageSnapshot>,
     source: String,
+    fetched_at: Option<u64>,
 }
 
 fn unix_now() -> u64 {
@@ -384,7 +539,14 @@ fn builtin_context_length(model: &str) -> Option<u64> {
     None
 }
 
-fn resolve_context_length(model: &str, config: &ParsedConfig) -> u64 {
+fn resolve_context_length(
+    model: &str,
+    config: &ParsedConfig,
+    cli_override: Option<u64>,
+) -> u64 {
+    if let Some(n) = cli_override.filter(|&n| n > 0) {
+        return n;
+    }
     if let Ok(raw) = std::env::var("MUSE_OPS_CONTEXT_LENGTH") {
         if let Ok(n) = raw.trim().parse::<u64>() {
             if n > 0 {
@@ -458,10 +620,98 @@ struct MessageRow {
     reasoning_content: Option<String>,
 }
 
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+fn read_discord_model_override(
+    sessions_json_path: &Path,
+    session_id: &str,
+) -> Option<SessionModelOverride> {
+    let text = fs::read_to_string(sessions_json_path).ok()?;
+    let root: Value = serde_json::from_str(&text).ok()?;
+    let obj = root.as_object()?;
+
+    let extract_override = |entry: &Value| -> Option<SessionModelOverride> {
+        let ov = entry.get("model_override")?.as_object()?;
+        let model = ov
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let provider = ov
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(SessionModelOverride { model, provider })
+    };
+
+    // 1. Exact session_id match (key or entry.session_id / entry.id)
+    if !session_id.is_empty() {
+        if let Some(entry) = obj.get(session_id) {
+            if let Some(ov) = extract_override(entry) {
+                return Some(ov);
+            }
+        }
+        for entry in obj.values() {
+            let entry_sid = entry
+                .get("session_id")
+                .or_else(|| entry.get("id"))
+                .and_then(Value::as_str);
+            if entry_sid == Some(session_id) {
+                if let Some(ov) = extract_override(entry) {
+                    return Some(ov);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: latest Discord entry carrying model_override
+    let mut best: Option<(String, SessionModelOverride)> = None;
+    for (key, entry) in obj {
+        let is_discord = key.to_ascii_lowercase().contains("discord")
+            || entry
+                .get("platform")
+                .or_else(|| entry.get("source"))
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case("discord"))
+                .unwrap_or(false);
+        if !is_discord {
+            continue;
+        }
+        let Some(ov) = extract_override(entry) else {
+            continue;
+        };
+        let updated = entry
+            .get("updated_at")
+            .or_else(|| entry.get("last_activity_at"))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => format!("{n}"),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        if best
+            .as_ref()
+            .map(|(best_ts, _)| updated >= *best_ts)
+            .unwrap_or(true)
+        {
+            best = Some((updated, ov));
+        }
+    }
+    best.map(|(_, ov)| ov)
+}
+
 fn read_latest_discord_session(
-    state_db: &Path,
+    paths: &HermesPaths,
     config: &ParsedConfig,
+    context_length_override: Option<u64>,
+    refresh_mode: RefreshMode,
 ) -> Result<SessionSnapshot, String> {
+    let state_db = &paths.state_db;
     let conn = Connection::open_with_flags(
         state_db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -487,22 +737,49 @@ fn read_latest_discord_session(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(Value::Null);
     let runtime = model_config.get("gateway_runtime");
-    let provider = runtime
+    let runtime_provider = runtime
         .and_then(|r| r.get("provider"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let model = session_model
+    let runtime_model = runtime
+        .and_then(|r| r.get("model"))
+        .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            runtime
-                .and_then(|r| r.get("model"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .or_else(|| config.model_default.clone())
-        .unwrap_or_else(|| "unknown".to_string());
+        .map(str::to_string);
+    let db_model = session_model
+        .filter(|s| !s.trim().is_empty())
+        .or(runtime_model);
+    let model_override = read_discord_model_override(&paths.sessions_json, &session_id);
+    let config_is_newer_or_equal = match (file_mtime(&paths.config_path), file_mtime(state_db)) {
+        (Some(cfg_t), Some(db_t)) => cfg_t >= db_t,
+        _ => false,
+    };
 
-    let context_max = resolve_context_length(&model, config);
+    let (model, provider, model_source) = if let Some(ov) = model_override {
+        (
+            ov.model,
+            ov.provider.or(runtime_provider),
+            "sessions.json model_override".to_string(),
+        )
+    } else if refresh_mode == RefreshMode::Model && config_is_newer_or_equal {
+        if let Some(cfg_model) = config.model_default.clone() {
+            (cfg_model, runtime_provider, "config.yaml model.default".to_string())
+        } else {
+            (
+                db_model.unwrap_or_else(|| "unknown".to_string()),
+                runtime_provider,
+                "state.db sessions.model".to_string(),
+            )
+        }
+    } else if let Some(m) = db_model {
+        (m, runtime_provider, "state.db sessions.model".to_string())
+    } else if let Some(cfg_model) = config.model_default.clone() {
+        (cfg_model, runtime_provider, "config.yaml model.default".to_string())
+    } else {
+        ("unknown".to_string(), runtime_provider, "unknown".to_string())
+    };
+
+    let context_max = resolve_context_length(&model, config, context_length_override);
     let mut context_used: u64 = 0;
     let mut anchor_valid = false;
     if let Some(anchor) = model_config.get("_usage_anchor").and_then(Value::as_object) {
@@ -607,6 +884,8 @@ fn read_latest_discord_session(
         context_max,
         effort,
         effort_source,
+        model_source,
+        session_source: "state.db".to_string(),
     })
 }
 
@@ -721,10 +1000,40 @@ fn fetch_usage_live(url: &str, api_key: &str) -> Result<UsageSnapshot, String> {
     }
 }
 
-fn resolve_usage(paths: &HermesPaths, prev_cache: Option<&UsageCache>) -> UsageResult {
-    let usage_url = std::env::var("OPENCODE_USAGE_URL")
-        .ok()
+fn resolve_usage(
+    paths: &HermesPaths,
+    prev_cache: Option<&UsageCache>,
+    usage_url_override: Option<&str>,
+    fetch_live: bool,
+    refresh_mode: RefreshMode,
+) -> UsageResult {
+    if !fetch_live {
+        if let Some(cache) = prev_cache {
+            if !cache.usage.is_empty() {
+                return UsageResult {
+                    usage: Some(cache.usage.clone()),
+                    source: format!(
+                        "cache (fetchedAt={}, skipped live fetch for refresh={})",
+                        cache.fetched_at,
+                        refresh_mode.as_str()
+                    ),
+                    fetched_at: Some(cache.fetched_at),
+                };
+            }
+        }
+        return UsageResult {
+            usage: None,
+            source: format!(
+                "unavailable (skipped live fetch for refresh={}, no cache)",
+                refresh_mode.as_str()
+            ),
+            fetched_at: None,
+        };
+    }
+    let usage_url = usage_url_override
         .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| nonempty_env("OPENCODE_USAGE_URL"))
         .unwrap_or_else(|| DEFAULT_OPENCODE_USAGE_URL.to_string());
     if let Some(api_key) = resolve_secret(paths, "OPENCODE_GO_API_KEY") {
         match fetch_usage_live(&usage_url, &api_key) {
@@ -732,6 +1041,7 @@ fn resolve_usage(paths: &HermesPaths, prev_cache: Option<&UsageCache>) -> UsageR
                 return UsageResult {
                     usage: Some(usage),
                     source: "live".to_string(),
+                    fetched_at: Some(unix_now()),
                 }
             }
             Err(err) => {
@@ -740,12 +1050,14 @@ fn resolve_usage(paths: &HermesPaths, prev_cache: Option<&UsageCache>) -> UsageR
                         return UsageResult {
                             usage: Some(cache.usage.clone()),
                             source: format!("cache (live failed: {err})"),
+                            fetched_at: Some(cache.fetched_at),
                         };
                     }
                 }
                 return UsageResult {
                     usage: None,
                     source: format!("unavailable (live failed: {err})"),
+                    fetched_at: None,
                 };
             }
         }
@@ -755,12 +1067,14 @@ fn resolve_usage(paths: &HermesPaths, prev_cache: Option<&UsageCache>) -> UsageR
             return UsageResult {
                 usage: Some(cache.usage.clone()),
                 source: format!("cache (fetchedAt={})", cache.fetched_at),
+                fetched_at: Some(cache.fetched_at),
             };
         }
     }
     UsageResult {
         usage: None,
         source: "unavailable (no API key)".to_string(),
+        fetched_at: None,
     }
 }
 
@@ -773,7 +1087,25 @@ fn write_state(path: &Path, state: &ProfileState) -> Result<(), String> {
     create_parent_dir(path).map_err(|e| format!("failed to create state dir: {e}"))?;
     let json = serde_json::to_string_pretty(state)
         .map_err(|e| format!("failed to serialize state: {e}"))?;
-    fs::write(path, format!("{json}\n")).map_err(|e| format!("failed to write state: {e}"))
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("discord_profile_state.json");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+    if let Err(err) = fs::write(&tmp_path, format!("{json}\n")) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write temp state: {err}"));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to rename temp state: {err}"));
+    }
+    Ok(())
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -781,7 +1113,12 @@ fn sha256_hex(text: &str) -> String {
     hex::encode(digest)
 }
 
-fn patch_discord_description(api_base: &str, token: &str, description: &str) -> Result<(), String> {
+fn patch_discord_description(
+    api_base: &str,
+    user_agent: &str,
+    token: &str,
+    description: &str,
+) -> Result<(), String> {
     let url = format!("{}/applications/@me", api_base.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(10))
@@ -791,10 +1128,7 @@ fn patch_discord_description(api_base: &str, token: &str, description: &str) -> 
         .patch(&url)
         .set("Authorization", &format!("Bot {token}"))
         .set("Content-Type", "application/json")
-        .set(
-            "User-Agent",
-            "DiscordBot (https://github.com/Parumezatizu/haribote-muse, 0.1)",
-        )
+        .set("User-Agent", user_agent)
         .send_json(body);
     match response {
         Ok(_) => Ok(()),
@@ -816,22 +1150,63 @@ fn patch_discord_description(api_base: &str, token: &str, description: &str) -> 
     }
 }
 
-pub fn run(dry_run: bool) -> i32 {
-    let paths = HermesPaths::from_env();
-    let _ = &paths.home;
-    let config = parse_hermes_config(&paths.config_path);
-    let snapshot = match read_latest_discord_session(&paths.state_db, &config) {
-        Ok(snapshot) => snapshot,
+pub fn run(args: &Args) -> i32 {
+    let refresh_mode = match resolve_refresh_mode(args) {
+        Ok(mode) => mode,
         Err(err) => {
             eprintln!("error: {err}");
             return 1;
         }
     };
+    let paths = HermesPaths::from_args_and_env(args);
+    let _ = &paths.home;
     let previous_state = read_state(&paths.state_path);
+    let prev_session_cache = previous_state
+        .as_ref()
+        .and_then(|s| s.session_cache.as_ref())
+        .filter(|c| c.is_usable());
+
+    let (snapshot, session_cache_to_save) = if refresh_mode == RefreshMode::Usage {
+        if let Some(cached) = prev_session_cache {
+            (cached.to_snapshot(), cached.clone())
+        } else {
+            let config = parse_hermes_config(&paths.config_path);
+            match read_latest_discord_session(&paths, &config, args.context_length, refresh_mode) {
+                Ok(snap) => {
+                    let cache = SessionCache::from_snapshot(&snap, unix_now());
+                    (snap, cache)
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return 1;
+                }
+            }
+        }
+    } else {
+        let config = parse_hermes_config(&paths.config_path);
+        match read_latest_discord_session(&paths, &config, args.context_length, refresh_mode) {
+            Ok(snap) => {
+                let cache = SessionCache::from_snapshot(&snap, unix_now());
+                (snap, cache)
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return 1;
+            }
+        }
+    };
+
     let prev_cache = previous_state
         .as_ref()
         .and_then(|s| s.usage_cache.as_ref());
-    let usage_result = resolve_usage(&paths, prev_cache);
+    let fetch_usage_live_flag = matches!(refresh_mode, RefreshMode::All | RefreshMode::Usage);
+    let usage_result = resolve_usage(
+        &paths,
+        prev_cache,
+        args.opencode_usage_url.as_deref(),
+        fetch_usage_live_flag,
+        refresh_mode,
+    );
     let usage = usage_result.usage.clone().unwrap_or(UsageSnapshot {
         five_hour: None,
         weekly: None,
@@ -840,18 +1215,24 @@ pub fn run(dry_run: bool) -> i32 {
     let description = build_description(&snapshot, &usage);
     let hash = sha256_hex(&description);
 
-    if dry_run {
+    if args.dry_run {
         println!("{description}");
         println!();
         println!("--- sources ---");
-        println!("session: {}", snapshot.session_id);
-        println!("model: {}", snapshot.model);
+        println!("refresh: {}", refresh_mode.as_str());
+        println!("session: {} ({})", snapshot.session_id, snapshot.session_source);
+        println!("model: {} ({})", snapshot.model, snapshot.model_source);
         if let Some(provider) = &snapshot.provider {
             println!("provider: {provider}");
         }
         println!("effort: {} ({})", snapshot.effort, snapshot.effort_source);
+        let ctx_source = if snapshot.session_source.starts_with("sessionCache") {
+            "sessionCache"
+        } else {
+            "state.db sessions.model_config._usage_anchor + messages delta"
+        };
         println!(
-            "context: {}/{} ({}%) from state.db sessions.model_config._usage_anchor + messages delta",
+            "context: {}/{} ({}%) from {ctx_source}",
             snapshot.context_used,
             snapshot.context_max,
             if snapshot.context_max > 0 {
@@ -861,7 +1242,11 @@ pub fn run(dry_run: bool) -> i32 {
                 0
             }
         );
-        println!("usage: {} ({})", usage_result.source, snapshot.provider.as_deref().unwrap_or("opencode-go"));
+        println!(
+            "usage: {} ({})",
+            usage_result.source,
+            snapshot.provider.as_deref().unwrap_or("opencode-go")
+        );
         println!("discord: dry-run (no PATCH sent)");
         return 0;
     }
@@ -870,9 +1255,10 @@ pub fn run(dry_run: bool) -> i32 {
         description: description.clone(),
         hash: hash.clone(),
         usage_cache: usage_result.usage.clone().map(|u| UsageCache {
-            fetched_at: unix_now(),
+            fetched_at: usage_result.fetched_at.unwrap_or_else(unix_now),
             usage: u,
         }),
+        session_cache: Some(session_cache_to_save),
         updated_at: String::new(),
     };
 
@@ -897,11 +1283,21 @@ pub fn run(dry_run: bool) -> i32 {
         eprintln!("error: DISCORD_BOT_TOKEN is not configured");
         return 1;
     };
-    let api_base = std::env::var("DISCORD_API_BASE")
-        .ok()
+    let api_base = args
+        .discord_api_base
+        .as_deref()
         .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| nonempty_env("DISCORD_API_BASE"))
         .unwrap_or_else(|| DEFAULT_DISCORD_API_BASE.to_string());
-    if let Err(err) = patch_discord_description(&api_base, &token, &description) {
+    let user_agent = args
+        .discord_user_agent
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| nonempty_env("DISCORD_USER_AGENT"))
+        .unwrap_or_else(|| DEFAULT_DISCORD_USER_AGENT.to_string());
+    if let Err(err) = patch_discord_description(&api_base, &user_agent, &token, &description) {
         eprintln!("error: {err}");
         return 1;
     }
@@ -926,6 +1322,8 @@ mod tests {
             context_max: 100_000,
             effort: "low".to_string(),
             effort_source: "test".to_string(),
+            model_source: "test".to_string(),
+            session_source: "test".to_string(),
         }
     }
 

@@ -1,11 +1,17 @@
 [Unit]
-Description=T3 Code tailnet-only TCP forwarder to loopback
+Description=Tailnet-only TCP forwarder to loopback (muse-ops)
+# tailscaled.service は Tailscale 環境向けの任意順序指定。
+# 別の VPN / オーバーレイネットワークを使う場合や未導入の場合は tailscaled.service を外すか置換する。
 After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
 Type=simple
+# Default values; FORWARD_LISTEN_HOSTS は必須のため ~/.config/t3-tailnet-forward.env で指定する
+Environment=FORWARD_PORTS=3773,18796
+Environment=FORWARD_TARGET_HOST=127.0.0.1
 EnvironmentFile=-%h/.config/t3-tailnet-forward.env
+# muse-ops を別パス（例: /usr/local/bin/muse-ops）に配置した場合は ExecStart を置換する
 ExecStart=%h/.local/bin/muse-ops tailnet-forward
 Restart=always
 RestartSec=2
@@ -13,10 +19,14 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 
-# 例: ~/.config/t3-tailnet-forward.env
-# FORWARD_LISTEN_HOSTS=<tailscale-ipv4>,<tailscale-ipv6>
-# FORWARD_PORTS=3773,18796
-# FORWARD_TARGET_HOST=127.0.0.1
+# 前提:
+# - systemd user インスタンスが有効な Linux 環境であること
+# - muse-ops バイナリが配置済みであること
+#
+# 必須設定例 (~/.config/t3-tailnet-forward.env):
+#   FORWARD_LISTEN_HOSTS=<tailnet-ipv4>,<tailnet-ipv6>
+#   FORWARD_PORTS=3773,18796
+#   FORWARD_TARGET_HOST=127.0.0.1
 #
 # install:
 #   cargo build --release

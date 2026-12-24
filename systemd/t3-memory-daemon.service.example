@@ -4,18 +4,36 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/.local/share/babelea-consolidated/app
+# Default values; override per host in ~/.config/t3-memory-daemon.env
 Environment=T3CODE_HOME=%h/.t3
+Environment=BABELEA_APP_DIR=%h/.local/share/babelea-consolidated/app
+Environment=BABELEA_STORE_DIR=%h/.local/share/babelea-consolidated/default
+Environment=BABELEA_HOST=127.0.0.1
+Environment=BABELEA_PORT=18796
+Environment=NODE_BIN=node
+EnvironmentFile=-%h/.config/t3-memory-daemon.env
 Nice=10
-ExecStart=%h/.local/share/babelea-consolidated/app/bin/run-node24.sh %h/.local/share/babelea-consolidated/app/src/memory-daemon.mjs --store %h/.local/share/babelea-consolidated/default --host 127.0.0.1 --port 18796
+ExecStart=/bin/sh -c 'exec "$NODE_BIN" "$BABELEA_APP_DIR/src/memory-daemon.mjs" --store "$BABELEA_STORE_DIR" --host "$BABELEA_HOST" --port "$BABELEA_PORT"'
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=default.target
 
-# 前提: ~/.local/share/babelea-consolidated/app が配置済みであること。
-# 詳細: https://github.com/Parumezatizu/babelea-memory-consolidator
+# 前提:
+# - systemd user インスタンスが有効な Linux 環境であること
+# - Node.js（babelea-memory-consolidator の要求バージョン、例: Node 24+）が利用可能であること
+# - babelea-memory-consolidator が BABELEA_APP_DIR に配置済みであること
+#   詳細: https://github.com/Parumezatizu/babelea-memory-consolidator
+#
+# 環境に合わせて ~/.config/t3-memory-daemon.env を作成して上書きする例:
+#   NODE_BIN=/usr/bin/node
+#   T3CODE_HOME=/home/<user>/.t3
+#   BABELEA_APP_DIR=/home/<user>/.local/share/babelea-consolidated/app
+#   BABELEA_STORE_DIR=/home/<user>/.local/share/babelea-consolidated/default
+#   BABELEA_HOST=127.0.0.1
+#   BABELEA_PORT=18796
+#
 # install:
 #   cp systemd/t3-memory-daemon.service.example ~/.config/systemd/user/t3-memory-daemon.service
 #   systemctl --user daemon-reload && systemctl --user enable --now t3-memory-daemon.service

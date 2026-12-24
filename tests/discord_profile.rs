@@ -215,8 +215,10 @@ fn base_command(home: &Path) -> Command {
     cmd.env("HERMES_HOME", home)
         .env_remove("HERMES_STATE_DB")
         .env_remove("HERMES_CONFIG_PATH")
+        .env_remove("HERMES_SESSIONS_JSON")
         .env_remove("HERMES_ENV_PATH")
         .env_remove("DISCORD_PROFILE_STATE_PATH")
+        .env_remove("DISCORD_PROFILE_REFRESH")
         .env_remove("DISCORD_API_BASE")
         .env_remove("OPENCODE_USAGE_URL")
         .env_remove("OPENCODE_GO_API_KEY")
@@ -417,4 +419,242 @@ fn missing_state_db_is_a_clean_error() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("error:"));
+}
+
+#[test]
+fn cli_overrides_discord_user_agent_and_context_length() {
+    let home = temp_dir("cli-overrides");
+    setup_hermes(&home, "custom-model", 50_000, false);
+    let (discord_port, discord_rx, discord_handle) = spawn_mock_server(
+        1,
+        MockReply::ok_json(r#"{"description":"ok"}"#),
+    );
+    let out = base_command(&home)
+        .args([
+            "discord-profile",
+            "--discord-api-base",
+            &format!("http://127.0.0.1:{discord_port}"),
+            "--discord-user-agent",
+            "DiscordBot (https://example.test/bot, 1.0)",
+            "--context-length",
+            "100000",
+        ])
+        .env("DISCORD_BOT_TOKEN", "test-discord-token")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let patch = discord_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(patch
+        .headers
+        .to_ascii_lowercase()
+        .contains("user-agent: discordbot (https://example.test/bot, 1.0)"));
+    let body: Value = serde_json::from_str(&patch.body).unwrap();
+    assert!(body["description"].as_str().unwrap().contains("/100k)"));
+    discord_handle.join().unwrap();
+}
+
+#[test]
+fn refresh_usage_uses_session_cache_and_updates_usage_live() {
+    let home = temp_dir("refresh-usage");
+    // Intentionally do NOT create state.db to prove sessionCache is reused.
+    fs::create_dir_all(home.join("cache")).unwrap();
+    let state_path = home.join("cache/discord_profile_state.json");
+    fs::write(
+        &state_path,
+        r#"{
+            "description": "old",
+            "hash": "oldhash",
+            "usageCache": {"fetchedAt": 100, "fiveHour": 1, "weekly": 2, "monthly": 3},
+            "sessionCache": {
+                "sessionId": "cached-session",
+                "model": "cached-model",
+                "provider": "opencode-go",
+                "effort": "high",
+                "effortSource": "config.yaml agent.reasoning_effort",
+                "contextUsed": 50000,
+                "contextMax": 200000,
+                "updatedAt": 100
+            },
+            "updatedAt": "2026-01-01T00:00:00+00:00"
+        }"#, 
+    )
+    .unwrap();
+
+    let usage_body = r#"{"usage":{"rolling":{"percent":25.0},"weekly":{"percent":40.0},"monthly":{"percent":60.0}}}"#;
+    let (usage_port, usage_rx, usage_handle) =
+        spawn_mock_server(1, MockReply::ok_json(usage_body));
+    let (discord_port, discord_rx, discord_handle) =
+        spawn_mock_server(1, MockReply::ok_json(r#"{"description":"ok"}"#));
+
+    let dry = base_command(&home)
+        .args(["discord-profile", "--refresh", "usage", "--dry-run"])
+        .env("OPENCODE_USAGE_URL", "http://127.0.0.1:1/usage")
+        .env("OPENCODE_GO_API_KEY", "secret-key")
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("refresh: usage"));
+    assert!(dry_out.contains("🧠 cached-model · effort high"));
+    assert!(dry_out.contains("🧩 ctx 25% (50k/200k)"));
+    assert!(dry_out.contains("sessionCache"));
+    assert!(!dry_out.contains("secret-key"));
+
+    let out = base_command(&home)
+        .args(["discord-profile", "--refresh", "usage"])
+        .env("DISCORD_API_BASE", format!("http://127.0.0.1:{discord_port}"))
+        .env("OPENCODE_USAGE_URL", format!("http://127.0.0.1:{usage_port}/zen/go/v1/usage"))
+        .env("OPENCODE_GO_API_KEY", "secret-key")
+        .env("DISCORD_BOT_TOKEN", "secret-token")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let usage_req = usage_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(usage_req.method, "GET");
+    usage_handle.join().unwrap();
+
+    let patch = discord_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body: Value = serde_json::from_str(&patch.body).unwrap();
+    let desc = body["description"].as_str().unwrap();
+    assert!(desc.contains("🧠 cached-model · effort high"));
+    assert!(desc.contains("🧩 ctx 25% (50k/200k)"));
+    assert!(desc.contains("📊 OpenCode Go: 5h 25% / 週 40% / 月 60%"));
+    discord_handle.join().unwrap();
+
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(saved["sessionCache"]["model"], "cached-model");
+    assert_eq!(saved["usageCache"]["fiveHour"], 25.0);
+}
+
+#[test]
+fn refresh_ctx_skips_usage_api_and_keeps_usage_cache() {
+    let home = temp_dir("refresh-ctx");
+    setup_hermes(&home, "deepseek-v4.1-flash", 120_000, false);
+    fs::create_dir_all(home.join("cache")).unwrap();
+    let state_path = home.join("cache/discord_profile_state.json");
+    fs::write(
+        &state_path,
+        r#"{"description":"old","hash":"oldhash","usageCache":{"fetchedAt":555,"fiveHour":9,"weekly":18,"monthly":27},"updatedAt":"2026-01-01T00:00:00+00:00"}"#, 
+    )
+    .unwrap();
+
+    let (discord_port, discord_rx, discord_handle) =
+        spawn_mock_server(1, MockReply::ok_json(r#"{"description":"ok"}"#));
+
+    let out = base_command(&home)
+        .args(["discord-profile", "--refresh", "ctx"])
+        .env("DISCORD_API_BASE", format!("http://127.0.0.1:{discord_port}"))
+        // Closed port proves usage API is never called.
+        .env("OPENCODE_USAGE_URL", "http://127.0.0.1:1/usage")
+        .env("OPENCODE_GO_API_KEY", "secret-key")
+        .env("DISCORD_BOT_TOKEN", "secret-token")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let patch = discord_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body: Value = serde_json::from_str(&patch.body).unwrap();
+    let desc = body["description"].as_str().unwrap();
+    assert!(desc.contains("🧩 ctx 61% (121k/200k)"));
+    assert!(desc.contains("📊 OpenCode Go: 5h 9% / 週 18% / 月 27%"));
+    discord_handle.join().unwrap();
+
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(saved["usageCache"]["fetchedAt"], 555);
+    assert_eq!(saved["sessionCache"]["contextUsed"], 121_019);
+}
+
+#[test]
+fn refresh_model_applies_sessions_json_override_and_skips_usage_api() {
+    let home = temp_dir("refresh-model");
+    setup_hermes(&home, "old-model", 40_000, false);
+    fs::create_dir_all(home.join("cache")).unwrap();
+    fs::create_dir_all(home.join("sessions")).unwrap();
+    let state_path = home.join("cache/discord_profile_state.json");
+    fs::write(
+        &state_path,
+        r#"{"description":"old","hash":"oldhash","usageCache":{"fetchedAt":777,"fiveHour":4,"weekly":8,"monthly":12},"updatedAt":"2026-01-01T00:00:00+00:00"}"#, 
+    )
+    .unwrap();
+    let sessions_json_path = home.join("sessions/sessions.json");
+    fs::write(
+        &sessions_json_path,
+        r#"{
+            "discord:dm:12345": {
+                "session_id": "session-test",
+                "platform": "discord",
+                "model_override": {
+                    "model": "claude-sonnet-4-5",
+                    "provider": "anthropic"
+                }
+            }
+        }"#, 
+    )
+    .unwrap();
+
+    let (discord_port, discord_rx, discord_handle) =
+        spawn_mock_server(1, MockReply::ok_json(r#"{"description":"ok"}"#));
+
+    let dry = base_command(&home)
+        .args(["discord-profile", "--dry-run"])
+        .env("DISCORD_PROFILE_REFRESH", "model")
+        .env("OPENCODE_USAGE_URL", "http://127.0.0.1:1/usage")
+        .env("OPENCODE_GO_API_KEY", "secret-key")
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("refresh: model"));
+    assert!(dry_out.contains("🧠 claude-sonnet-4-5 · effort low"));
+    assert!(dry_out.contains("sessions.json model_override"));
+    assert!(dry_out.contains("provider: anthropic"));
+    assert!(dry_out.contains("skipped live fetch for refresh=model"));
+    assert!(!dry_out.contains("secret-key"));
+
+    let out = base_command(&home)
+        .args(["discord-profile", "--refresh", "model"])
+        .env("DISCORD_PROFILE_REFRESH", "all")
+        .env("DISCORD_API_BASE", format!("http://127.0.0.1:{discord_port}"))
+        .env("OPENCODE_USAGE_URL", "http://127.0.0.1:1/usage")
+        .env("OPENCODE_GO_API_KEY", "secret-key")
+        .env("DISCORD_BOT_TOKEN", "secret-token")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let patch = discord_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let body: Value = serde_json::from_str(&patch.body).unwrap();
+    let desc = body["description"].as_str().unwrap();
+    assert!(desc.contains("🧠 claude-sonnet-4-5 · effort low"));
+    assert!(desc.contains("📊 OpenCode Go: 5h 4% / 週 8% / 月 12%"));
+    discord_handle.join().unwrap();
+
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(saved["usageCache"]["fetchedAt"], 777);
+    assert_eq!(saved["sessionCache"]["model"], "claude-sonnet-4-5");
+    assert_eq!(saved["sessionCache"]["provider"], "anthropic");
+}
+
+#[test]
+fn backward_compat_old_state_json_loads_without_session_cache() {
+    let home = temp_dir("compat-state");
+    setup_hermes(&home, "deepseek-v4.1-flash", 20_000, false);
+    fs::create_dir_all(home.join("cache")).unwrap();
+    let state_path = home.join("cache/discord_profile_state.json");
+    fs::write(
+        &state_path,
+        r#"{"description":"legacy","hash":"legacyhash","usageCache":{"fetchedAt":321,"fiveHour":7,"weekly":14,"monthly":21},"updatedAt":"2026-01-01T00:00:00+00:00"}"#, 
+    )
+    .unwrap();
+
+    let out = base_command(&home)
+        .args(["discord-profile", "--refresh", "ctx", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("refresh: ctx"));
+    assert!(stdout.contains("📊 OpenCode Go: 5h 7% / 週 14% / 月 21%"));
+    assert!(stdout.contains("usage: cache (fetchedAt=321"));
 }

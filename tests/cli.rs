@@ -37,6 +37,7 @@ fn help_works_for_root_and_subcommands() {
     for args in [
         vec!["--help"],
         vec!["thread-watch", "--help"],
+        vec!["thread-watch-ensure", "--help"],
         vec!["service-watch", "--help"],
         vec!["tailnet-forward", "--help"],
         vec!["discord-profile", "--help"],
@@ -84,6 +85,7 @@ fn thread_watch_notifies_once_and_pauses_job() {
         "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$FAKE_HERMES_LOG\"\n",
     );
 
+    let nonexistent_env = dir.join("nonexistent.env");
     let run = || {
         Command::new(bin())
             .arg("thread-watch")
@@ -92,6 +94,8 @@ fn thread_watch_notifies_once_and_pauses_job() {
             .env("T3_BIN", &t3)
             .env("HERMES_BIN", &hermes)
             .env("STATE_DIR", &state_dir)
+            .env("HERMES_ENV_PATH", &nonexistent_env)
+            .env_remove("OPENCODE_GO_API_KEY")
             .env("FAKE_T3_JSON", &t3_json)
             .env("FAKE_HERMES_LOG", &hermes_log)
             .output()
@@ -143,6 +147,8 @@ fn thread_watch_is_silent_while_waiting_or_running() {
             .env("THREAD_ID", "thread-abc")
             .env("T3_BIN", &t3)
             .env("STATE_DIR", &state_dir)
+            .env("HERMES_ENV_PATH", dir.join("nonexistent.env"))
+            .env_remove("OPENCODE_GO_API_KEY")
             .env("FAKE_T3_JSON", &t3_json)
             .output()
             .unwrap();
@@ -161,6 +167,51 @@ fn thread_watch_without_thread_id_is_silent_success() {
         .unwrap();
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn thread_watch_resolves_t3_from_path_and_accepts_cli_overrides() {
+    let dir = temp_dir("thread-path-cli");
+    let bin_dir = dir.join("bin");
+    let hermes_home = dir.join("custom-hermes");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let t3_json = dir.join("thread.json");
+    fs::write(
+        &t3_json,
+        r#"{"thread":{"status":"completed","title":"Path test"},"messages":[{"role":"assistant","text":"ok"}]}"#,
+    )
+    .unwrap();
+    write_executable(&bin_dir.join("t3"), "#!/bin/sh\ncat \"$FAKE_T3_JSON\"\n");
+
+    let path = format!(
+        "{}:{}",
+        bin_dir.to_string_lossy(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(bin())
+        .args([
+            "thread-watch",
+            "--thread-id",
+            "cli-thread-1",
+            "--hermes-home",
+            hermes_home.to_str().unwrap(),
+        ])
+        .env("PATH", &path)
+        .env("HOME", &dir)
+        .env_remove("T3_BIN")
+        .env_remove("THREAD_ID")
+        .env_remove("STATE_DIR")
+        .env_remove("OPENCODE_GO_API_KEY")
+        .env("HERMES_ENV_PATH", dir.join("nonexistent.env"))
+        .env("FAKE_T3_JSON", &t3_json)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("✅ T3 Code「Path test」が終了しました"));
+    assert!(hermes_home
+        .join("cache/t3_watch_done_cli-thread-1.marker")
+        .exists());
 }
 
 fn spawn_health_server(requests: usize) -> (u16, thread::JoinHandle<()>) {
@@ -279,10 +330,44 @@ fn service_watch_unreachable_health_is_down() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("⚠️ T3 Code がダウンしています"));
+    assert!(stdout.contains(&format!("ss -ltnp | grep {port}")));
     let state: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
     assert_eq!(state["healthy"], false);
     assert_eq!(state["http"], "HTTP error: URLError");
+}
+
+#[test]
+fn service_watch_cli_overrides_take_precedence() {
+    let dir = temp_dir("service-cli");
+    let systemctl = dir.join("fake-systemctl");
+    write_executable(&systemctl, "#!/bin/sh\necho inactive\n");
+    let state_dir = dir.join("custom-state");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let out = Command::new(bin())
+        .args([
+            "service-watch",
+            "--service-name",
+            "custom.service",
+            "--health-url",
+            &format!("http://127.0.0.1:{port}/health"),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--systemctl-bin",
+            systemctl.to_str().unwrap(),
+        ])
+        .env("T3_SERVICE_NAME", "ignored.service")
+        .env_remove("STATE_PATH")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("systemctl --user status custom.service"));
+    assert!(stdout.contains(&format!("ss -ltnp | grep {port}")));
+    assert!(state_dir.join("t3_service_watch_state.json").exists());
 }
 
 #[test]
@@ -336,4 +421,322 @@ fn tailnet_forward_relays_tcp_to_target() {
     let _ = child.kill();
     let _ = child.wait();
     target_handle.join().unwrap();
+}
+
+fn spawn_chat_mock_server(
+    status: u16,
+    body: String,
+    delay: Duration,
+) -> (u16, std::sync::mpsc::Receiver<String>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let head = String::from_utf8_lossy(&buf[..pos]);
+                                for line in head.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(start) = header_end {
+                            if buf.len() >= start + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            let reason = if status == 200 { "OK" } else { "Error" };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (port, rx, handle)
+}
+
+#[test]
+fn thread_watch_summarizes_with_deepseek_and_keeps_header_marker_and_pause() {
+    let dir = temp_dir("thread-summary-ok");
+    let state_dir = dir.join("state");
+    let t3_json = dir.join("thread.json");
+    let hermes_log = dir.join("hermes.log");
+    fs::write(
+        &t3_json,
+        r#"{
+            "thread": {
+                "status": "completed",
+                "title": "Summary Task",
+                "link": "https://example.test/thread/sum1",
+                "pendingRequestCount": 0,
+                "waitingForInput": false
+            },
+            "messages": [
+                {"role": "assistant", "text": "Verbose raw log output that should be summarized cleanly."}
+            ]
+        }"#, 
+    )
+    .unwrap();
+    let t3 = dir.join("t3");
+    write_executable(&t3, "#!/bin/sh\ncat \"$FAKE_T3_JSON\"\n");
+    let hermes = dir.join("hermes");
+    write_executable(&hermes, "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$FAKE_HERMES_LOG\"\n");
+
+    let reply = serde_json::json!({
+        "choices": [{"message": {"content": "- 実施: 要約機能を実装\n- 結果: テスト全PASS\n- 注意点: なし"}}]
+    })
+    .to_string();
+    let (port, rx, handle) = spawn_chat_mock_server(200, reply, Duration::ZERO);
+
+    let out = Command::new(bin())
+        .args([
+            "thread-watch",
+            "--summarize-url",
+            &format!("http://127.0.0.1:{port}/chat/completions"),
+            "--summary-model",
+            "deepseek-v4.1-flash",
+        ])
+        .env("THREAD_ID", "thread-sum-1")
+        .env("JOB_ID", "job-sum-1")
+        .env("T3_BIN", &t3)
+        .env("HERMES_BIN", &hermes)
+        .env("STATE_DIR", &state_dir)
+        .env("OPENCODE_GO_API_KEY", "secret-summary-key-123")
+        .env("FAKE_T3_JSON", &t3_json)
+        .env("FAKE_HERMES_LOG", &hermes_log)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("✅ T3 Code「Summary Task」が終了しました（status: completed）"));
+    assert!(stdout.contains("https://example.test/thread/sum1"));
+    assert!(stdout.contains("- 実施: 要約機能を実装"));
+    assert!(!stdout.contains("Verbose raw log output"));
+    assert!(!stdout.contains("secret-summary-key-123"));
+    assert!(!stderr.contains("secret-summary-key-123"));
+    assert!(state_dir.join("t3_watch_done_thread-sum-1.marker").exists());
+    assert_eq!(fs::read_to_string(&hermes_log).unwrap().trim(), "cron pause job-sum-1");
+
+    let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let req_lower = req.to_ascii_lowercase();
+    assert!(req_lower.contains("authorization: bearer secret-summary-key-123"));
+    assert!(req_lower.contains("x-opencode-session: muse-ops-watch-"));
+    assert!(req.contains("deepseek-v4.1-flash"));
+    handle.join().unwrap();
+}
+
+#[test]
+fn thread_watch_falls_back_to_1200_chars_on_api_error_timeout_and_missing_key() {
+    let dir = temp_dir("thread-summary-fallback");
+    let long_raw = "あ".repeat(1500);
+    let t3_json = dir.join("thread.json");
+    fs::write(
+        &t3_json,
+        serde_json::json!({
+            "thread": {"status": "completed", "title": "Fallback Task"},
+            "messages": [{"role": "assistant", "text": long_raw}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let t3 = dir.join("t3");
+    write_executable(&t3, "#!/bin/sh\ncat \"$FAKE_T3_JSON\"\n");
+
+    // 1) HTTP 500 error fallback (and no secret leak)
+    let (err_port, _rx1, h1) = spawn_chat_mock_server(500, r#"{"error":"boom"}"#.to_string(), Duration::ZERO);
+    let state1 = dir.join("state-err");
+    let out1 = Command::new(bin())
+        .args([
+            "thread-watch",
+            "--summarize-url",
+            &format!("http://127.0.0.1:{err_port}/chat/completions"),
+        ])
+        .env("THREAD_ID", "tid-err")
+        .env("T3_BIN", &t3)
+        .env("STATE_DIR", &state1)
+        .env("OPENCODE_GO_API_KEY", "super-secret-err-key")
+        .env("FAKE_T3_JSON", &t3_json)
+        .output()
+        .unwrap();
+    assert!(out1.status.success());
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(stdout1.contains("Fallback Task"));
+    assert!(stdout1.contains("…（続きはスレッド参照）"));
+    let body1 = stdout1.split("\n\n").nth(1).unwrap();
+    assert_eq!(body1.lines().next().unwrap().chars().count(), 1200);
+    assert!(!stdout1.contains("super-secret-err-key"));
+    assert!(!stderr1.contains("super-secret-err-key"));
+    h1.join().unwrap();
+
+    // 2) Timeout fallback
+    let (slow_port, _rx2, h2) = spawn_chat_mock_server(200, r#"{"choices":[]}"#.to_string(), Duration::from_secs(2));
+    let state2 = dir.join("state-timeout");
+    let out2 = Command::new(bin())
+        .args([
+            "thread-watch",
+            "--summarize-url",
+            &format!("http://127.0.0.1:{slow_port}/chat/completions"),
+            "--summary-timeout-secs",
+            "1",
+        ])
+        .env("THREAD_ID", "tid-timeout")
+        .env("T3_BIN", &t3)
+        .env("STATE_DIR", &state2)
+        .env("OPENCODE_GO_API_KEY", "super-secret-timeout-key")
+        .env("FAKE_T3_JSON", &t3_json)
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(stdout2.contains("…（続きはスレッド参照）"));
+    assert!(!stdout2.contains("super-secret-timeout-key"));
+    assert!(!String::from_utf8_lossy(&out2.stderr).contains("super-secret-timeout-key"));
+    let _ = h2.join();
+
+    // 3) Missing key fallback
+    let state3 = dir.join("state-nokey");
+    let out3 = Command::new(bin())
+        .arg("thread-watch")
+        .env("THREAD_ID", "tid-nokey")
+        .env("T3_BIN", &t3)
+        .env("STATE_DIR", &state3)
+        .env("HERMES_ENV_PATH", dir.join("missing.env"))
+        .env_remove("OPENCODE_GO_API_KEY")
+        .env("FAKE_T3_JSON", &t3_json)
+        .output()
+        .unwrap();
+    assert!(out3.status.success());
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(stdout3.contains("…（続きはスレッド参照）"));
+}
+
+#[test]
+fn thread_watch_ensure_creates_dedupes_and_rearms_paused_job() {
+    let dir = temp_dir("thread-ensure");
+    let hermes_home = dir.join("hermes");
+    let cron_dir = hermes_home.join("cron");
+    let cache_dir = hermes_home.join("cache");
+    fs::create_dir_all(&cron_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    let jobs_json = cron_dir.join("jobs.json");
+    fs::write(&jobs_json, r#"{"jobs":[]}"#.as_bytes()).unwrap();
+
+    let hermes_log = dir.join("hermes.log");
+    let hermes = dir.join("fake-hermes");
+    write_executable(
+        &hermes,
+        r#"#!/bin/sh
+printf '%s
+' "$*" >> "$FAKE_HERMES_LOG"
+if [ "$1" = "cron" ] && [ "$2" = "create" ]; then
+  echo "Created job ID: deadbeef1234"
+fi
+"#,
+    );
+
+    // 1) Create new watcher
+    let out1 = Command::new(bin())
+        .args([
+            "thread-watch-ensure",
+            "--thread-id",
+            "mcp:launch:test-ensure-1",
+            "--title",
+            "Ensure Test",
+            "--deliver",
+            "discord:12345",
+            "--hermes-home",
+            hermes_home.to_str().unwrap(),
+            "--hermes-bin",
+            hermes.to_str().unwrap(),
+        ])
+        .env("FAKE_HERMES_LOG", &hermes_log)
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(stdout1.contains("created job deadbeef1234"));
+    let log1 = fs::read_to_string(&hermes_log).unwrap();
+    assert!(log1.contains("cron create every 1m"));
+    assert!(log1.contains("--repeat 1440"));
+    assert!(log1.contains("--deliver discord:12345"));
+
+    // Find generated script and verify JOB_ID was written
+    let script_name = fs::read_dir(hermes_home.join("scripts"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|n| n.starts_with("t3_watch_auto_"))
+        .unwrap();
+    let script_content = fs::read_to_string(hermes_home.join("scripts").join(&script_name)).unwrap();
+    assert!(script_content.contains("THREAD_ID='mcp:launch:test-ensure-1'"));
+    assert!(script_content.contains("JOB_ID='deadbeef1234'"));
+
+    // 2) Simulate existing paused job + marker, then call with --rearm
+    fs::write(
+        &jobs_json,
+        serde_json::json!({
+            "jobs": [{
+                "id": "deadbeef1234",
+                "name": "t3-watch-ensure-test",
+                "script": script_name,
+                "enabled": false,
+                "state": "paused",
+                "schedule_display": "every 5m",
+                "repeat": {"times": 288},
+                "deliver": "discord:12345"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let marker = cache_dir.join("t3_watch_done_mcp:launch:test-ensure-1.marker");
+    fs::write(&marker, "completed\n").unwrap();
+    fs::write(&hermes_log, "").unwrap();
+
+    let out2 = Command::new(bin())
+        .args([
+            "thread-watch-ensure",
+            "--thread-id",
+            "mcp:launch:test-ensure-1",
+            "--rearm",
+            "--hermes-home",
+            hermes_home.to_str().unwrap(),
+            "--hermes-bin",
+            hermes.to_str().unwrap(),
+        ])
+        .env("FAKE_HERMES_LOG", &hermes_log)
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    assert!(!marker.exists());
+    let log2 = fs::read_to_string(&hermes_log).unwrap();
+    assert!(log2.contains("cron edit deadbeef1234 --schedule every 1m --repeat 1440"));
+    assert!(log2.contains("cron resume deadbeef1234"));
+    assert!(!log2.contains("cron create"));
 }

@@ -1,10 +1,27 @@
 use std::io::Write;
 use std::time::Duration;
 
+use clap::Args as ClapArgs;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
-use crate::util::csv_env;
+use crate::util::{csv_env, nonempty_env, parse_csv};
+
+const DEFAULT_FORWARD_PORTS: &str = "3773,18796";
+const DEFAULT_FORWARD_TARGET_HOST: &str = "127.0.0.1";
+
+#[derive(ClapArgs, Debug, Default, Clone)]
+pub struct Args {
+    /// Comma-separated listen hosts/IPs (overrides FORWARD_LISTEN_HOSTS)
+    #[arg(long)]
+    pub listen_hosts: Option<String>,
+    /// Comma-separated TCP ports to forward (overrides FORWARD_PORTS)
+    #[arg(long)]
+    pub ports: Option<String>,
+    /// Upstream target host (overrides FORWARD_TARGET_HOST)
+    #[arg(long)]
+    pub target_host: Option<String>,
+}
 
 async fn bind_listener(host: &str, port: u16) -> Result<Vec<TcpListener>, std::io::Error> {
     let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
@@ -68,13 +85,23 @@ async fn handle_client(mut client: TcpStream, target_host: String, port: u16) {
     let _ = upstream.shutdown().await;
 }
 
-pub async fn run() -> i32 {
-    let listen_hosts = csv_env("FORWARD_LISTEN_HOSTS", "");
+pub async fn run(args: &Args) -> i32 {
+    let listen_hosts = args
+        .listen_hosts
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(parse_csv)
+        .unwrap_or_else(|| csv_env("FORWARD_LISTEN_HOSTS", ""));
     if listen_hosts.is_empty() {
         eprintln!("FORWARD_LISTEN_HOSTS is required");
         return 2;
     }
-    let ports_raw = csv_env("FORWARD_PORTS", "3773,18796");
+    let ports_raw = args
+        .ports
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(parse_csv)
+        .unwrap_or_else(|| csv_env("FORWARD_PORTS", DEFAULT_FORWARD_PORTS));
     let mut ports = Vec::new();
     for raw in &ports_raw {
         match raw.parse::<u16>() {
@@ -85,8 +112,13 @@ pub async fn run() -> i32 {
             }
         }
     }
-    let target_host = std::env::var("FORWARD_TARGET_HOST")
-        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let target_host = args
+        .target_host
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| nonempty_env("FORWARD_TARGET_HOST"))
+        .unwrap_or_else(|| DEFAULT_FORWARD_TARGET_HOST.to_string());
 
     let mut listeners: Vec<(u16, TcpListener)> = Vec::new();
     for port in ports {

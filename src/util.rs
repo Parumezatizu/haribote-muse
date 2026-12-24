@@ -49,13 +49,26 @@ pub fn nonempty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-pub fn csv_env(name: &str, default: &str) -> Vec<String> {
-    let raw = env::var(name).unwrap_or_else(|_| default.to_string());
+pub fn hermes_home(cli_override: Option<&str>) -> PathBuf {
+    let raw = cli_override
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| nonempty_env("HERMES_HOME"))
+        .unwrap_or_else(|| "~/.hermes".to_string());
+    expand_tilde(&raw)
+}
+
+pub fn parse_csv(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .collect()
+}
+
+pub fn csv_env(name: &str, default: &str) -> Vec<String> {
+    let raw = nonempty_env(name).unwrap_or_else(|| default.to_string());
+    parse_csv(&raw)
 }
 
 /// Run a command, capture stdout/stderr, and kill it if it exceeds `timeout`.

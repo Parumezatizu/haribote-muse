@@ -2,6 +2,7 @@ mod discord_profile;
 mod service_watch;
 mod tailnet_forward;
 mod thread_watch;
+mod thread_watch_ensure;
 mod util;
 
 use clap::{Parser, Subcommand};
@@ -22,30 +23,30 @@ struct Cli {
 enum Commands {
     /// Watch one T3 Code thread and report once when its run ends
     #[command(name = "thread-watch")]
-    ThreadWatch,
+    ThreadWatch(thread_watch::Args),
+    /// Ensure a Hermes cron watcher exists (and is armed) for a T3 Code thread
+    #[command(name = "thread-watch-ensure")]
+    ThreadWatchEnsure(thread_watch_ensure::Args),
     /// Watch the local T3 Code service and report down/recovery transitions
     #[command(name = "service-watch")]
-    ServiceWatch,
+    ServiceWatch(service_watch::Args),
     /// Tailnet-only TCP forwarder to loopback
     #[command(name = "tailnet-forward")]
-    TailnetForward,
+    TailnetForward(tailnet_forward::Args),
     /// Update the Discord bot application description from the latest Hermes session
     #[command(name = "discord-profile")]
-    DiscordProfile {
-        /// Print the generated description and data sources without PATCHing Discord
-        #[arg(long)]
-        dry_run: bool,
-    },
+    DiscordProfile(discord_profile::Args),
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.command {
-        Commands::ThreadWatch => thread_watch::run(),
-        Commands::ServiceWatch => service_watch::run(),
-        Commands::TailnetForward => tailnet_forward::run().await,
-        Commands::DiscordProfile { dry_run } => discord_profile::run(dry_run),
+        Commands::ThreadWatch(args) => thread_watch::run(&args),
+        Commands::ThreadWatchEnsure(args) => thread_watch_ensure::run(&args),
+        Commands::ServiceWatch(args) => service_watch::run(&args),
+        Commands::TailnetForward(args) => tailnet_forward::run(&args).await,
+        Commands::DiscordProfile(args) => discord_profile::run(&args),
     };
     ExitCode::from(code as u8)
 }
