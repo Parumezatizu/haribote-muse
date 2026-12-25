@@ -1,4 +1,5 @@
 mod discord_profile;
+mod error_watch;
 mod events;
 mod service_watch;
 mod tailnet_forward;
@@ -51,6 +52,9 @@ enum Commands {
     /// Per-task persistent file store (task.json/brief.md/log.jsonl/artifacts.json)
     #[command(name = "task")]
     Task(task_store::Args),
+    /// Watch T3 Code error/terminal_failure items and report new matching errors
+    #[command(name = "error-watch")]
+    ErrorWatch(error_watch::Args),
 }
 
 #[tokio::main]
@@ -66,6 +70,7 @@ async fn main() -> ExitCode {
         Commands::Event(args) => events::run_event(&args),
         Commands::Inbox(args) => events::run_inbox(&args),
         Commands::Task(args) => task_store::run(&args),
+        Commands::ErrorWatch(args) => error_watch::run(&args),
     };
     ExitCode::from(code as u8)
 }

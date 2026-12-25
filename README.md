@@ -18,7 +18,7 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 - **入口**: Discord DM → Hermes Gateway（受付・即答・タスク振り分け・承認仲介）
 - **実行**: T3 Code threads（リポジトリ作業） / Hermes `delegate_task`（非開発タスク）
 - **記憶（任意）**: `babelea-memory-consolidator` 等の外部長期記憶デーモン（Tier 1 SSOT / Tier 2 episodes / Tier 3 thread history）。エージェント固有の対話設定は Hermes 内蔵メモリに分離
-- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `service-watch` / `tailnet-forward` / `discord-profile` / `task` / `todo` / `event` / `inbox`）
+- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `service-watch` / `error-watch` / `tailnet-forward` / `discord-profile` / `task` / `todo` / `event` / `inbox`）
 - **外部公開なし**: daemon は loopback、遠隔アクセスは Tailscale 等の閉域網限定（詳細は `docs/architecture.md`）
 
 ## ディレクトリ
@@ -26,9 +26,10 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 ```
 Cargo.toml / Cargo.lock              Rust crate（バイナリ名 muse-ops）
 src/                                 Rust 実装
-tests/                               結合テスト（cli.rs / discord_profile.rs / todo.rs / task_store.rs）
+tests/                               結合テスト（cli.rs / discord_profile.rs / todo.rs / task_store.rs / error_watch.rs）
 scripts/muse-ops-thread-watch.sh     Hermes cron 用の薄いラッパー
 scripts/muse-ops-service-watch.sh    Hermes cron 用の薄いラッパー
+scripts/muse-ops-error-watch.sh      Hermes cron 用の薄いラッパー
 scripts/muse-ops-discord-profile.sh        Hermes cron 用の薄いラッパー
 scripts/muse-ops-discord-profile-usage.sh  1分毎 usage 更新用の薄いラッパー
 hooks/discord-profile-sync/                Hermes Gateway Event Hook（ctx/model 即時同期）
@@ -109,6 +110,66 @@ hermes cron create "every 1m" --name "t3-watch-<name>" --no-agent \
   --script muse-ops-thread-watch.sh --deliver discord:<chat_id> \
   --no-wrap-response --catch-up off --repeat 1440
 ```
+
+### `muse-ops error-watch`（T3 provider エラー監視）
+
+T3 Code の状態 DB（既定 `~/.t3/userdata/statev2.sqlite`）にある `error` / `terminal_failure` 型ターンアイテムを読み取り専用で走査し、指定スレッドの `payload_json` から抽出したメッセージがパターンに一致する**新しい**項目だけを通知します。特定スレッド・特定エラー専用の使い捨てスクリプトを置き換える汎用機能です。
+
+| 環境変数 | CLI 引数 | 必須/任意 | 既定値 | 説明 |
+|---|---|---|---|---|
+| — | `--thread-id <id>` | 必須（複数指定可） | なし | 監視対象の T3 Code スレッド ID。`--thread-id a --thread-id b` のように繰り返す |
+| — | `--pattern <str>` | 任意（複数指定可） | `503`, `Service Unavailable` | 大文字小文字を無視した部分一致パターン。指定時は既定パターンを置き換える（例: `--pattern 502`） |
+| — | `--since <ISO8601>` | 任意 | 状態ファイルの `lastSeenAt` | 指定時刻以降（`>=`、境界含む）の項目のみ対象。初回に過去のエラーを通知したくない場合に使う |
+| `MUSE_OPS_ERROR_WATCH_STATE` | `--state-file <path>` | 任意 | `$XDG_DATA_HOME/muse-ops/error-watch/watch-<threadhash>-<patternhash>.json` | 重複防止状態ファイル。明示時は1ファイルにスレッド×パターン別エントリを保存 |
+| — | `--once` | 任意 | 単回スキャン | cron 向けに1回スキャンして終了（未指定でも単回スキャン） |
+| — | `--json` | 任意 | `false` | 検知結果を JSON 形式で出力 |
+| `T3_DB_PATH` | `--t3-db <path>` | 任意 | `~/.t3/userdata/statev2.sqlite` | T3 Code 状態 SQLite のパス（読み取り専用オープン） |
+
+- **検知対象**: `orchestration_v2_projection_turn_items` の `type IN ('error','terminal_failure')`。`payload_json` の `failure.message` → `message` / `error` / `text` / `detail` / `reason` / `summary` → `title` → 生 JSON の順でメッセージを抽出し、`updated_at DESC, ordinal DESC` の最新一致項目を1件検知します。
+- **出力**: 新規該当エラーが無ければ**標準出力は空・exit 0**。検知時のみ `⚠️ T3 Code エラー検知（自動通知・未検証）: HTTP 503`、スレッドのタイトル/ID、時刻、概要（最大600文字、超過分は `…`）を出力します。スレッド情報の `payload_json` に `link` / `url` があれば URL 行も付けます。`--json` は同じ内容を `{"detections":[...]}` で出力します（該当なしは空・exit 0）。
+- **重複防止**: 状態ファイルは `{"version":1,"entries":{"<threadId>|<patternHash>":{"lastKey":"<ordinal>|<updatedAt>","lastSeenAt":"...","lastNotifiedAt":"...","lastKind":"..."}}}` 形式。同一 `ordinal|updatedAt` の項目は1回だけ通知し、`--since` 省略時は前回の `lastSeenAt` 以降を走査します。既定の状態パスはスレッドID集合とパターン集合のハッシュで分離されるため、別スレッド・別パターンの監視が互いに影響しません。
+- **既存 watcher / plugin との組み合わせ**: `thread-watch` は正常終了を `events.jsonl` に記録して gateway plugin が対談役を wake する仕組みですが、`error-watch` は provider エラー検知専用の独立した no-agent cron watchdog です。`events.jsonl` や完了マーカーには触れず、検知時だけ stdout に短文を出すので、Hermes cron の `--no-agent --deliver discord:<chat_id>` でそのまま Discord へ届きます。`thread-watch` / `service-watch` と並行運用でき、通常終了の wake フローを妨げません。
+
+```bash
+# 単体実行（検知時のみ標準出力に表示）
+muse-ops error-watch --thread-id '<thread-id>' --once
+
+# 複数スレッド・複数パターン・JSON
+muse-ops error-watch \
+  --thread-id '<thread-id-1>' --thread-id '<thread-id-2>' \
+  --pattern 503 --pattern 'Service Unavailable' --pattern 502 \
+  --since 2026-12-25T00:00:00Z --once --json
+
+# Hermes cron 登録例: 薄いラッパーに引数を埋め込み、1分毎に no-agent 実行
+# ~/.hermes/scripts/muse-ops-error-watch-<name>.sh:
+#   #!/usr/bin/env bash
+#   exec "$HOME/.local/bin/muse-ops" error-watch --thread-id '<thread-id>' --once
+hermes cron create "every 1m" --name "muse-error-watch-<name>" --no-agent \
+  --script muse-ops-error-watch-<name>.sh --deliver discord:<chat_id> \
+  --no-wrap-response --catch-up off
+```
+
+**既存の一時スクリプト（`~/.hermes/scripts/t3_503_watch_746a866d.sh`）からの移行手順（live 未適用）**:
+
+1. 新しいバイナリをビルド・配置する（旧バイナリはバックアップ）。
+   ```bash
+   cargo build --release
+   cp -a ~/.local/bin/muse-ops ~/.local/bin/muse-ops.bak-$(date +%Y%m%d-%H%M%S) 2>/dev/null || true
+   install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
+   ```
+2. 新ラッパーを作成する（旧スクリプトは削除せず残す）。初回通知を抑えたい場合は旧スクリプトの `since` 値（例: `2026-12-25T08:56:48Z`）を `--since` に渡す。省略すると初回に既存の最新一致エラーを1回通知する。
+   ```bash
+   cp scripts/muse-ops-error-watch.sh ~/.hermes/scripts/muse-ops-error-watch-<name>.sh
+   # 上記スクリプトの exec 行に --thread-id '<thread-id>' --since '<old-since>' --once を追記
+   ~/.hermes/scripts/muse-ops-error-watch-<name>.sh; echo "exit=$?"
+   ```
+3. 新 cron ジョブを `--no-agent --deliver discord:<chat_id>` で登録し、旧 cron ジョブを pause/無効化する。旧状態ファイル（`~/.hermes/cache/t3_503_watch_746a866d.state`）は新形式と互換がないため移行せず、`--since` で境界を合わせる。
+4. しばらく並行確認後、旧スクリプトと旧 cron を削除する。
+
+**ロールバック手順**:
+- 新 cron ジョブを pause/削除し、旧 `t3_503_watch_746a866d.sh` の cron を resume する。
+- 必要なら `install -Dm755 ~/.local/bin/muse-ops.bak-<timestamp> ~/.local/bin/muse-ops` で旧バイナリへ戻す（新サブコマンドは追加のみで既存 `todo` / `inbox` / `thread-watch` / `event` の挙動・データ形式は変えていない）。
+- 新状態ファイル `~/.local/share/muse-ops/error-watch/` 配下を削除すれば次回再度初回検知となる。
 
 ### `muse-ops thread-watch-ensure`（自動ウォッチャー登録・再アーム）
 
