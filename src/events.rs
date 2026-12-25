@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Subcommand};
@@ -8,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::task_store;
-use crate::util::{create_parent_dir, expand_tilde, nonempty_env, now_iso8601};
+use crate::util::{atomic_write_0600, expand_tilde, nonempty_env, now_iso8601, with_file_lock};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -209,9 +208,7 @@ pub fn load_events(path: &Path) -> Result<Vec<CompletionEvent>, String> {
     Ok(events)
 }
 
-pub fn save_events(path: &Path, events: &[CompletionEvent]) -> Result<(), String> {
-    create_parent_dir(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
-    let tmp = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+fn save_events_unlocked(path: &Path, events: &[CompletionEvent]) -> Result<(), String> {
     let mut content = String::new();
     for event in events {
         let line = serde_json::to_string(event)
@@ -219,14 +216,12 @@ pub fn save_events(path: &Path, events: &[CompletionEvent]) -> Result<(), String
         content.push_str(&line);
         content.push('\n');
     }
-    let mut file = fs::File::create(&tmp)
-        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    file.flush()
-        .map_err(|e| format!("failed to flush {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("failed to replace {}: {e}", path.display()))
+    atomic_write_0600(path, content.as_bytes())
+}
+
+#[allow(dead_code)]
+pub fn save_events(path: &Path, events: &[CompletionEvent]) -> Result<(), String> {
+    with_file_lock(path, || save_events_unlocked(path, events))
 }
 
 /// Insert or replace the event for `event.thread_id`, resetting it to unprocessed.
@@ -234,33 +229,37 @@ pub fn upsert_event(path: &Path, event: CompletionEvent) -> Result<CompletionEve
     if event.thread_id.trim().is_empty() {
         return Err("thread id must not be empty".to_string());
     }
-    let mut events = load_events(path)?;
-    if let Some(existing) = events.iter_mut().find(|e| e.thread_id == event.thread_id) {
-        *existing = event.clone();
-    } else {
-        events.push(event.clone());
-    }
-    save_events(path, &events)?;
-    Ok(event)
+    with_file_lock(path, || {
+        let mut events = load_events(path)?;
+        if let Some(existing) = events.iter_mut().find(|e| e.thread_id == event.thread_id) {
+            *existing = event.clone();
+        } else {
+            events.push(event.clone());
+        }
+        save_events_unlocked(path, &events)?;
+        Ok(event)
+    })
 }
 
 pub fn verify_event(path: &Path, thread_id: &str) -> Result<CompletionEvent, String> {
-    let mut events = load_events(path)?;
-    let event = events
-        .iter_mut()
-        .find(|e| e.thread_id == thread_id)
-        .ok_or_else(|| format!("event for thread '{thread_id}' not found"))?;
-    let now = now_iso8601();
-    event.state = "verified".to_string();
-    event.processed = true;
-    event.verified = true;
-    event.verified_at = Some(now.clone());
-    event.dismissed_at = None;
-    event.dismiss_reason = None;
-    event.updated_at = now;
-    let result = event.clone();
-    save_events(path, &events)?;
-    Ok(result)
+    with_file_lock(path, || {
+        let mut events = load_events(path)?;
+        let event = events
+            .iter_mut()
+            .find(|e| e.thread_id == thread_id)
+            .ok_or_else(|| format!("event for thread '{thread_id}' not found"))?;
+        let now = now_iso8601();
+        event.state = "verified".to_string();
+        event.processed = true;
+        event.verified = true;
+        event.verified_at = Some(now.clone());
+        event.dismissed_at = None;
+        event.dismiss_reason = None;
+        event.updated_at = now;
+        let result = event.clone();
+        save_events_unlocked(path, &events)?;
+        Ok(result)
+    })
 }
 
 pub fn dismiss_event(
@@ -268,39 +267,43 @@ pub fn dismiss_event(
     thread_id: &str,
     reason: &str,
 ) -> Result<CompletionEvent, String> {
-    let mut events = load_events(path)?;
-    let event = events
-        .iter_mut()
-        .find(|e| e.thread_id == thread_id)
-        .ok_or_else(|| format!("event for thread '{thread_id}' not found"))?;
-    let now = now_iso8601();
-    event.state = "dismissed".to_string();
-    event.processed = true;
-    event.verified = false;
-    event.verified_at = None;
-    event.dismissed_at = Some(now.clone());
-    event.dismiss_reason = Some(reason.to_string());
-    event.updated_at = now;
-    let result = event.clone();
-    save_events(path, &events)?;
-    Ok(result)
+    with_file_lock(path, || {
+        let mut events = load_events(path)?;
+        let event = events
+            .iter_mut()
+            .find(|e| e.thread_id == thread_id)
+            .ok_or_else(|| format!("event for thread '{thread_id}' not found"))?;
+        let now = now_iso8601();
+        event.state = "dismissed".to_string();
+        event.processed = true;
+        event.verified = false;
+        event.verified_at = None;
+        event.dismissed_at = Some(now.clone());
+        event.dismiss_reason = Some(reason.to_string());
+        event.updated_at = now;
+        let result = event.clone();
+        save_events_unlocked(path, &events)?;
+        Ok(result)
+    })
 }
 
 pub fn mark_injected(path: &Path, event_id: &str) -> Result<CompletionEvent, String> {
-    let mut events = load_events(path)?;
-    let event = events
-        .iter_mut()
-        .find(|e| e.event_id == event_id)
-        .ok_or_else(|| format!("event '{event_id}' not found"))?;
-    let now = now_iso8601();
-    event.injected = true;
-    event.injected_at = Some(now.clone());
-    event.injection_attempts = event.injection_attempts.saturating_add(1);
-    event.last_injection_error = None;
-    event.updated_at = now;
-    let result = event.clone();
-    save_events(path, &events)?;
-    Ok(result)
+    with_file_lock(path, || {
+        let mut events = load_events(path)?;
+        let event = events
+            .iter_mut()
+            .find(|e| e.event_id == event_id)
+            .ok_or_else(|| format!("event '{event_id}' not found"))?;
+        let now = now_iso8601();
+        event.injected = true;
+        event.injected_at = Some(now.clone());
+        event.injection_attempts = event.injection_attempts.saturating_add(1);
+        event.last_injection_error = None;
+        event.updated_at = now;
+        let result = event.clone();
+        save_events_unlocked(path, &events)?;
+        Ok(result)
+    })
 }
 
 pub fn mark_injection_failed(
@@ -308,18 +311,20 @@ pub fn mark_injection_failed(
     event_id: &str,
     error: &str,
 ) -> Result<CompletionEvent, String> {
-    let mut events = load_events(path)?;
-    let event = events
-        .iter_mut()
-        .find(|e| e.event_id == event_id)
-        .ok_or_else(|| format!("event '{event_id}' not found"))?;
-    let now = now_iso8601();
-    event.injection_attempts = event.injection_attempts.saturating_add(1);
-    event.last_injection_error = Some(error.to_string());
-    event.updated_at = now;
-    let result = event.clone();
-    save_events(path, &events)?;
-    Ok(result)
+    with_file_lock(path, || {
+        let mut events = load_events(path)?;
+        let event = events
+            .iter_mut()
+            .find(|e| e.event_id == event_id)
+            .ok_or_else(|| format!("event '{event_id}' not found"))?;
+        let now = now_iso8601();
+        event.injection_attempts = event.injection_attempts.saturating_add(1);
+        event.last_injection_error = Some(error.to_string());
+        event.updated_at = now;
+        let result = event.clone();
+        save_events_unlocked(path, &events)?;
+        Ok(result)
+    })
 }
 
 #[derive(ClapArgs, Debug, Clone)]

@@ -45,8 +45,10 @@ plugins:
   entries:
     t3-thread-watch:
       allow_gateway_injection: true
-      discord_chat_id: "1585448561074770030"
-      poll_seconds: 5
+      settings:
+        discord_chat_id: "<DISCORD_CHAT_ID>"
+        discord_user_id: "<DISCORD_USER_ID>"
+        poll_seconds: 5
 2) Install the built binary: install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
 3) Restart the gateway: hermes gateway restart
 4) Rollback: scripts/install-t3-thread-watch-plugin.sh rollback <backup-dir>

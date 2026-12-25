@@ -57,12 +57,12 @@ struct CronJobEntry {
     deliver: Option<String>,
 }
 
-fn thread_hash_12(thread_id: &str) -> String {
+pub(crate) fn thread_hash_12(thread_id: &str) -> String {
     let digest = Sha256::digest(thread_id.as_bytes());
     hex::encode(&digest[..6])
 }
 
-fn auto_script_name(thread_id: &str) -> String {
+pub(crate) fn auto_script_name(thread_id: &str) -> String {
     format!("t3_watch_auto_{}.sh", thread_hash_12(thread_id))
 }
 
@@ -327,13 +327,14 @@ pub fn run(args: &Args) -> i32 {
     let expected_script = auto_script_name(&thread_id);
     let jobs = read_cron_jobs(&jobs_path);
     let marker = state_dir.join(format!("t3_watch_done_{thread_id}.marker"));
+    let wait_marker = state_dir.join(format!("t3_watch_wait_{thread_id}.marker"));
 
     if let Some(existing) = find_existing_job(&jobs, &scripts_dir, &thread_id, &expected_script) {
         let needs_edit = existing.schedule_display != schedule
             || existing.repeat_times != Some(repeat as u64);
         let is_paused = !existing.enabled || existing.state == "paused";
         let needs_resume = args.rearm && is_paused;
-        let needs_marker_clear = args.rearm && marker.exists();
+        let needs_marker_clear = args.rearm && (marker.exists() || wait_marker.exists());
 
         if args.dry_run {
             println!(
@@ -345,6 +346,7 @@ pub fn run(args: &Args) -> i32 {
 
         if needs_marker_clear {
             let _ = fs::remove_file(&marker);
+            let _ = fs::remove_file(&wait_marker);
         }
         if needs_edit {
             let repeat_str = repeat.to_string();
@@ -401,6 +403,9 @@ pub fn run(args: &Args) -> i32 {
 
     if marker.exists() {
         let _ = fs::remove_file(&marker);
+    }
+    if wait_marker.exists() {
+        let _ = fs::remove_file(&wait_marker);
     }
 
     if let Err(err) = write_wrapper_script(&script_path, &home, &thread_id, "") {

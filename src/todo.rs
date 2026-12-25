@@ -11,7 +11,8 @@ use serde_json::Value;
 use crate::events::{self, CompletionEvent};
 use crate::task_store;
 use crate::util::{
-    create_parent_dir, expand_tilde, nonempty_env, now_iso8601, run_command_timeout, which,
+    atomic_write_0600, atomic_write_locked, expand_tilde, json_count, nonempty_env, now_iso8601,
+    run_command_timeout, which, with_file_lock,
 };
 
 const DEFAULT_STALE_MINUTES: u64 = 30;
@@ -146,6 +147,14 @@ pub(crate) struct ManualStore {
     pub(crate) tasks: Vec<Task>,
 }
 
+fn deserialize_pending_bg<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(json_count(val.as_ref()))
+}
+
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 struct T3Thread {
@@ -179,6 +188,8 @@ struct T3Thread {
     parent_thread_id: Option<String>,
     #[serde(default)]
     item_count: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_pending_bg")]
+    pending_background_tasks: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -200,6 +211,8 @@ pub struct ThreadEntry {
     pub snoozed: bool,
     pub parent_thread_id: Option<String>,
     pub item_count: Option<u64>,
+    #[serde(default)]
+    pub pending_background_tasks: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -207,6 +220,35 @@ pub struct ThreadEntry {
 struct CacheFile {
     fetched_at: String,
     threads: Vec<ThreadEntry>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+struct AcceptanceProgress {
+    total: usize,
+    passed: usize,
+    failed: usize,
+    blocked: usize,
+    pending: usize,
+}
+
+fn summarize_acceptance(items: &[task_store::AcceptanceItem]) -> Option<AcceptanceProgress> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut prog = AcceptanceProgress {
+        total: items.len(),
+        ..Default::default()
+    };
+    for item in items {
+        match item.status.as_str() {
+            "pass" => prog.passed += 1,
+            "fail" => prog.failed += 1,
+            "blocked" => prog.blocked += 1,
+            _ => prog.pending += 1,
+        }
+    }
+    Some(prog)
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -240,6 +282,10 @@ struct DashboardItem {
     stale_after_days: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acceptance_progress: Option<AcceptanceProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_background_tasks: Option<u64>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -463,11 +509,10 @@ pub(crate) fn load_manual_store(path: &Path) -> Result<ManualStore, String> {
 }
 
 fn save_manual_store(path: &Path, store: &ManualStore) -> Result<(), String> {
-    create_parent_dir(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
     let mut json = serde_json::to_string_pretty(store)
         .map_err(|e| format!("failed to serialize task store: {e}"))?;
     json.push('\n');
-    fs::write(path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))
+    atomic_write_0600(path, json.as_bytes())
 }
 
 pub(crate) fn valid_manual_status(status: &str) -> bool {
@@ -588,31 +633,34 @@ fn transition_task(
             let _ = task_store::migrate_legacy(&tasks_dir, &legacy_path, None);
         }
     }
-    let mut record = task_store::load_task(&tasks_dir, id)?;
-    let now = now_iso8601();
-    record.status = new_status.to_string();
-    record.updated_at = now.clone();
-    record.last_activity_at = now.clone();
-    if new_status == "done" {
-        record.closed_at = Some(now.clone());
-    } else {
-        record.closed_at = None;
-        if new_status == "backlog" {
-            record.archived_at = None;
+    let (record, now) = task_store::with_task_lock(&tasks_dir, id, || {
+        let mut record = task_store::load_task(&tasks_dir, id)?;
+        let now = now_iso8601();
+        record.status = new_status.to_string();
+        record.updated_at = now.clone();
+        record.last_activity_at = now.clone();
+        if new_status == "done" {
+            record.closed_at = Some(now.clone());
+        } else {
+            record.closed_at = None;
+            if new_status == "backlog" {
+                record.archived_at = None;
+            }
         }
-    }
-    task_store::save_task(&tasks_dir, &record)?;
-    task_store::append_log(
-        &tasks_dir,
-        &record.id,
-        &task_store::LogEntry {
-            timestamp: now.clone(),
-            kind: "status".to_string(),
-            message: format!("status changed to {new_status} via muse-ops todo"),
-            thread_id: None,
-            details: None,
-        },
-    )?;
+        task_store::save_task(&tasks_dir, &record)?;
+        task_store::append_log(
+            &tasks_dir,
+            &record.id,
+            &task_store::LogEntry {
+                timestamp: now.clone(),
+                kind: "status".to_string(),
+                message: format!("status changed to {new_status} via muse-ops todo"),
+                thread_id: None,
+                details: None,
+            },
+        )?;
+        Ok((record, now))
+    })?;
     let mut legacy_updated = false;
     if sync_legacy {
         if let Some(task) = store.tasks.iter_mut().find(|t| t.id == id) {
@@ -633,26 +681,35 @@ fn transition_task(
 fn handle_action(args: &Args) -> Result<(), String> {
     let sync_legacy = should_sync_legacy_todo(args);
     let path = todo_file_path(args);
-    let mut store = if sync_legacy {
-        load_manual_store(&path)?
+    let run_inner = || -> Result<(), String> {
+        let mut store = if sync_legacy {
+            load_manual_store(&path)?
+        } else {
+            ManualStore::default()
+        };
+        let should_save_legacy = match args.action.as_ref() {
+            Some(Action::Add { .. }) => {
+                add_task(&mut store, args)?;
+                sync_legacy
+            }
+            Some(Action::Done { id }) => {
+                transition_task(&mut store, args, id, "done", sync_legacy)?
+            }
+            Some(Action::Reopen { id }) => {
+                transition_task(&mut store, args, id, "backlog", sync_legacy)?
+            }
+            _ => return Ok(()),
+        };
+        if should_save_legacy {
+            save_manual_store(&path, &store)?;
+        }
+        Ok(())
+    };
+    if sync_legacy {
+        with_file_lock(&path, run_inner)
     } else {
-        ManualStore::default()
-    };
-    let should_save_legacy = match args.action.as_ref() {
-        Some(Action::Add { .. }) => {
-            add_task(&mut store, args)?;
-            sync_legacy
-        }
-        Some(Action::Done { id }) => transition_task(&mut store, args, id, "done", sync_legacy)?,
-        Some(Action::Reopen { id }) => {
-            transition_task(&mut store, args, id, "backlog", sync_legacy)?
-        }
-        _ => return Ok(()),
-    };
-    if should_save_legacy {
-        save_manual_store(&path, &store)?;
+        run_inner()
     }
-    Ok(())
 }
 
 fn load_project_names(db_path: &Path) -> Vec<(String, String)> {
@@ -727,6 +784,7 @@ fn to_entry(t: T3Thread, project_name: Option<&str>) -> ThreadEntry {
         snoozed: t.snoozed,
         parent_thread_id: t.parent_thread_id,
         item_count: t.item_count,
+        pending_background_tasks: t.pending_background_tasks,
     }
 }
 
@@ -840,15 +898,13 @@ fn load_cache(path: &Path) -> Option<CacheFile> {
 }
 
 fn save_cache(path: &Path, fetched_at: &str, threads: &[ThreadEntry]) {
-    if create_parent_dir(path).is_err() {
-        return;
-    }
     let cache = CacheFile {
         fetched_at: fetched_at.to_string(),
         threads: threads.to_vec(),
     };
-    if let Ok(json) = serde_json::to_string_pretty(&cache) {
-        let _ = fs::write(path, json);
+    if let Ok(mut json) = serde_json::to_string_pretty(&cache) {
+        json.push('\n');
+        let _ = atomic_write_locked(path, json.as_bytes());
     }
 }
 
@@ -1012,8 +1068,14 @@ fn classify_t3_thread(t: &ThreadEntry) -> &'static str {
     if t.settled {
         return "done";
     }
+    if t.waiting_for_input || t.snoozed {
+        return "waiting";
+    }
+    if t.pending_background_tasks > 0 {
+        return "running";
+    }
     if matches!(t.status.as_str(), "running" | "starting" | "queued" | "preparing") {
-        if t.waiting_for_input || t.blocked_on_thread_wait || t.snoozed {
+        if t.blocked_on_thread_wait {
             return "waiting";
         }
         return "running";
@@ -1093,6 +1155,8 @@ fn task_record_to_item(
         archive_candidate: computed.archive_candidate,
         stale_after_days: Some(computed.stale_after_days),
         constraints: task.constraints.clone(),
+        acceptance_progress: summarize_acceptance(&task.acceptance),
+        pending_background_tasks: None,
     }
 }
 
@@ -1167,6 +1231,8 @@ fn event_to_item(
         archive_candidate: false,
         stale_after_days: None,
         constraints: Vec::new(),
+        acceptance_progress: None,
+        pending_background_tasks: None,
     }
 }
 
@@ -1222,6 +1288,12 @@ fn thread_to_item(t: &ThreadEntry, now: i64, stale_minutes: u64) -> DashboardIte
         archive_candidate: false,
         stale_after_days: None,
         constraints: Vec::new(),
+        acceptance_progress: None,
+        pending_background_tasks: if t.pending_background_tasks > 0 {
+            Some(t.pending_background_tasks)
+        } else {
+            None
+        },
     }
 }
 
@@ -1429,6 +1501,9 @@ fn build_dashboard(args: &Args) -> Dashboard {
         if let Some(linked_task) = task_by_thread.get(&ev.thread_id) {
             if item.constraints.is_empty() {
                 item.constraints = linked_task.constraints.clone();
+            }
+            if item.acceptance_progress.is_none() {
+                item.acceptance_progress = summarize_acceptance(&linked_task.acceptance);
             }
             if item.link.is_none() {
                 item.link = linked_task.links.first().cloned();
@@ -1909,6 +1984,7 @@ mod tests {
             snoozed: false,
             parent_thread_id: None,
             item_count: None,
+            pending_background_tasks: 0,
         };
         let now = 10_000i64; // arbitrary
         let running = make("running", false, false, "");

@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Args as ClapArgs;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 
 use crate::events::{self, CompletionEvent};
 use crate::util::{
-    expand_tilde, hermes_home, json_truthy, nonempty_env, run_command_timeout, which,
+    atomic_write_0600, expand_tilde, hermes_home, json_count, json_truthy, nonempty_env,
+    run_command_timeout, which,
 };
 
 const FINISHED: [&str; 5] = [
@@ -70,6 +72,9 @@ pub struct Args {
     /// Task store root (default ~/.local/share/muse-ops/tasks; overrides MUSE_OPS_TASKS_DIR)
     #[arg(long)]
     pub tasks_dir: Option<String>,
+    /// Optional path to T3 Code state sqlite for active background subagent verification (overrides T3_DB_PATH)
+    #[arg(long)]
+    pub t3_db: Option<String>,
 }
 
 pub fn resolve_bin(cli_override: Option<&str>, env_name: &str, cmd_name: &str) -> String {
@@ -269,24 +274,16 @@ struct TerminalThreadInfo<'a> {
     last_message: Option<&'a str>,
 }
 
-fn extract_terminal_info<'a>(
-    data: &'a Value,
-    thread_id: &'a str,
-) -> Option<TerminalThreadInfo<'a>> {
-    let thread = data.get("thread").and_then(Value::as_object)?;
-    let status = thread
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !FINISHED.contains(&status) {
-        return None;
-    }
-    if json_truthy(thread.get("pendingRequestCount"))
-        || json_truthy(thread.get("waitingForInput"))
-    {
-        return None;
-    }
+struct WaitingApprovalInfo<'a> {
+    raw_status: &'a str,
+    title: &'a str,
+    link: &'a str,
+    pending_request_count: u64,
+    waiting_for_input: bool,
+    last_message: Option<&'a str>,
+}
 
+fn last_assistant_message(data: &Value) -> Option<&str> {
     let messages = data
         .get("messages")
         .and_then(Value::as_array)
@@ -305,6 +302,162 @@ fn extract_terminal_info<'a>(
             }
         }
     }
+    last_text
+}
+
+fn extract_pending_bg_tasks_json(data: &Value) -> u64 {
+    let from_thread = data
+        .get("thread")
+        .and_then(|t| t.get("pendingBackgroundTasks"));
+    let count = json_count(from_thread);
+    if count > 0 {
+        return count;
+    }
+    json_count(data.get("pendingBackgroundTasks"))
+}
+
+fn query_db_active_subagents(db_path: &Path, thread_id: &str) -> u64 {
+    if !db_path.is_file() {
+        return 0;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return 0;
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(2));
+    conn.query_row(
+        "SELECT COUNT(*) FROM orchestration_v2_projection_subagents
+         WHERE thread_id = ?1
+           AND completed_at IS NULL
+           AND lower(status) NOT IN ('completed', 'failed', 'cancelled', 'canceled', 'interrupted', 'rolled_back', 'idle')",
+        [thread_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .or_else(|_| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_subagents
+             WHERE thread_id = ?1
+               AND lower(status) NOT IN ('completed', 'failed', 'cancelled', 'canceled', 'interrupted', 'rolled_back', 'idle')",
+            [thread_id],
+            |r| r.get::<_, i64>(0),
+        )
+    })
+    .ok()
+    .filter(|&n| n > 0)
+    .map(|n| n as u64)
+    .unwrap_or(0)
+}
+
+fn query_db_unresolved_requests(db_path: &Path, thread_id: &str) -> u64 {
+    if !db_path.is_file() {
+        return 0;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return 0;
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(2));
+    conn.query_row(
+        "SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests
+         WHERE thread_id = ?1
+           AND resolved_at IS NULL
+           AND lower(status) NOT IN ('resolved', 'cancelled', 'canceled', 'completed', 'dismissed')",
+        [thread_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .ok()
+    .filter(|&n| n > 0)
+    .map(|n| n as u64)
+    .unwrap_or(0)
+}
+
+fn resolve_optional_t3_db(args: &Args) -> Option<PathBuf> {
+    if let Some(p) = args.t3_db.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Some(expand_tilde(p));
+    }
+    if let Some(p) = nonempty_env("T3_DB_PATH") {
+        return Some(expand_tilde(&p));
+    }
+    // Avoid leaking global ~/.t3/userdata/statev2.sqlite into hermetic unit tests
+    // that override T3_BIN or STATE_DIR.
+    let custom_t3 = args.t3_bin.as_deref().filter(|s| !s.is_empty()).is_some()
+        || nonempty_env("T3_BIN").is_some();
+    let custom_state = args.state_dir.as_deref().filter(|s| !s.is_empty()).is_some()
+        || nonempty_env("STATE_DIR").is_some();
+    if custom_t3 || custom_state {
+        return None;
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".t3/userdata/statev2.sqlite"))
+}
+
+fn extract_waiting_approval<'a>(
+    data: &'a Value,
+    thread_id: &'a str,
+    db_unresolved_requests: u64,
+) -> Option<WaitingApprovalInfo<'a>> {
+    let thread = data.get("thread").and_then(Value::as_object)?;
+    let pending_req = json_count(thread.get("pendingRequestCount")).max(db_unresolved_requests);
+    let has_pending_req = json_truthy(thread.get("pendingRequestCount")) || pending_req > 0;
+    let waiting_for_input = json_truthy(thread.get("waitingForInput"));
+    if !has_pending_req && !waiting_for_input {
+        return None;
+    }
+    let raw_status = thread
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let title = thread
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(thread_id);
+    let link = thread.get("link").and_then(Value::as_str).unwrap_or("");
+    Some(WaitingApprovalInfo {
+        raw_status,
+        title,
+        link,
+        pending_request_count: if has_pending_req { pending_req.max(1) } else { 0 },
+        waiting_for_input,
+        last_message: last_assistant_message(data),
+    })
+}
+
+fn extract_terminal_info<'a>(
+    data: &'a Value,
+    thread_id: &'a str,
+) -> Option<TerminalThreadInfo<'a>> {
+    let thread = data.get("thread").and_then(Value::as_object)?;
+    let status = thread
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !FINISHED.contains(&status) {
+        return None;
+    }
+    if json_truthy(thread.get("pendingRequestCount"))
+        || json_truthy(thread.get("waitingForInput"))
+    {
+        return None;
+    }
+    if extract_pending_bg_tasks_json(data) > 0 {
+        return None;
+    }
+    if thread
+        .get("activeRunId")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+
+    let last_text = last_assistant_message(data);
     let title = thread
         .get("title")
         .and_then(Value::as_str)
@@ -410,6 +563,7 @@ pub fn run(args: &Args) -> i32 {
         .or_else(|| nonempty_env("STATE_DIR").map(|v| expand_tilde(&v)))
         .unwrap_or_else(|| hermes_home(args.hermes_home.as_deref()).join("cache"));
     let marker = state_dir.join(format!("t3_watch_done_{thread_id}.marker"));
+    let wait_marker = state_dir.join(format!("t3_watch_wait_{thread_id}.marker"));
     if marker.exists() {
         return 0;
     }
@@ -427,6 +581,93 @@ pub fn run(args: &Args) -> i32 {
         Ok(data) => data,
         Err(_) => return 0,
     };
+
+    let t3_db = resolve_optional_t3_db(args);
+    let db_unresolved_requests = t3_db
+        .as_deref()
+        .map(|p| query_db_unresolved_requests(p, &thread_id))
+        .unwrap_or(0);
+
+    // P0-3: Proactive approval / user-input notification (once per wait state, without pausing cron).
+    if let Some(wait_info) = extract_waiting_approval(&data, &thread_id, db_unresolved_requests) {
+        let sig = format!(
+            "pending={};waiting={}\n",
+            wait_info.pending_request_count, wait_info.waiting_for_input
+        );
+        if fs::read_to_string(&wait_marker).ok().as_deref() == Some(sig.as_str()) {
+            return 0;
+        }
+        let thread = data.get("thread");
+        let model = thread
+            .and_then(|t| t.get("model"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let project_id = thread
+            .and_then(|t| t.get("projectId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut summary = format!(
+            "承認・入力待ち検知 (threadStatus={}, pendingRequestCount={}, waitingForInput={})",
+            if wait_info.raw_status.is_empty() {
+                "waiting"
+            } else {
+                wait_info.raw_status
+            },
+            wait_info.pending_request_count,
+            wait_info.waiting_for_input
+        );
+        if let Some(msg) = wait_info.last_message {
+            let snippet = truncate_chars(msg, 300);
+            summary.push_str(&format!("\n直近応答: {snippet}"));
+        }
+        let event = CompletionEvent::new_record(
+            &thread_id,
+            wait_info.title,
+            "needs_approval",
+            wait_info.link,
+            model,
+            "",
+            project_id,
+            false,
+            Some(summary),
+            None,
+            None,
+            "watcher",
+        );
+        let events_path = events::resolve_events_path(args.events_file.as_deref());
+        match events::upsert_event(&events_path, event) {
+            Ok(saved_event) => {
+                let tasks_dir = crate::task_store::resolve_tasks_dir(args.tasks_dir.as_deref());
+                if let Err(err) =
+                    crate::task_store::record_completion_event(&tasks_dir, &saved_event)
+                {
+                    eprintln!("warning: failed to update linked task: {err}");
+                }
+                let _ = atomic_write_0600(&wait_marker, sig.as_bytes());
+            }
+            Err(err) => {
+                eprintln!("warning: failed to record needs_approval event: {err}");
+            }
+        }
+        return 0;
+    }
+
+    // Wait resolved -> clear wait dedup marker so a future approval prompt will notify again.
+    if wait_marker.exists() {
+        let _ = fs::remove_file(&wait_marker);
+    }
+
+    // Do not falsely treat a thread with active background subagents as finished.
+    let pending_bg = extract_pending_bg_tasks_json(&data).max(
+        t3_db
+            .as_deref()
+            .map(|p| query_db_active_subagents(p, &thread_id))
+            .unwrap_or(0),
+    );
+    if pending_bg > 0 {
+        return 0;
+    }
+
     let Some(parts) = build_report_parts(&data, &thread_id, args) else {
         return 0;
     };
@@ -489,7 +730,7 @@ pub fn run(args: &Args) -> i32 {
 
     // Mark after the event is durable so a retry cannot duplicate the notification
     // without leaving the event in the inbox.
-    if fs::write(&marker, format!("{status}\n")).is_err() {
+    if atomic_write_0600(&marker, format!("{status}\n").as_bytes()).is_err() {
         return 0;
     }
 

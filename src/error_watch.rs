@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,17 +9,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::util::{create_parent_dir, expand_tilde, nonempty_env, now_iso8601};
+use crate::util::{atomic_write_0600, expand_tilde, nonempty_env, now_iso8601, with_file_lock};
 
 const DEFAULT_PATTERNS: [&str; 2] = ["503", "Service Unavailable"];
+const DEFAULT_ACTIVE_PATTERNS: [&str; 5] = [
+    "503",
+    "Service Unavailable",
+    "502",
+    "429",
+    "UND_ERR_SOCKET",
+];
 const MAX_MESSAGE_CHARS: usize = 600;
 
 #[derive(ClapArgs, Debug, Default, Clone)]
 pub struct Args {
-    /// T3 Code thread ID to watch (repeatable)
-    #[arg(long = "thread-id", required = true, action = clap::ArgAction::Append)]
+    /// T3 Code thread ID to watch (repeatable; optional when --active is set)
+    #[arg(long = "thread-id", action = clap::ArgAction::Append)]
     pub thread_id: Vec<String>,
-    /// Error message pattern to match, case-insensitive (repeatable; defaults: 503, "Service Unavailable")
+    /// Automatically scan all active (running/waiting) threads in T3 SQLite
+    #[arg(long)]
+    pub active: bool,
+    /// Record detected errors into events.jsonl (source=error-watch) and linked task log.jsonl
+    #[arg(long)]
+    pub to_inbox: bool,
+    /// Path to events.jsonl when --to-inbox is set (overrides MUSE_OPS_EVENTS_FILE)
+    #[arg(long)]
+    pub events_file: Option<String>,
+    /// Task store root when --to-inbox is set (overrides MUSE_OPS_TASKS_DIR)
+    #[arg(long)]
+    pub tasks_dir: Option<String>,
+    /// Error message pattern to match, case-insensitive (repeatable; defaults: 503, "Service Unavailable", plus 502/429/UND_ERR_SOCKET with --active)
     #[arg(long = "pattern", action = clap::ArgAction::Append)]
     pub pattern: Vec<String>,
     /// Only inspect error items updated at or after this RFC3339 timestamp (default: last seen in state)
@@ -108,9 +126,19 @@ fn short_hash(input: &str, bytes: usize) -> String {
     hex::encode(&digest[..bytes])
 }
 
+#[allow(dead_code)]
 fn resolve_patterns(cli: &[String]) -> Vec<String> {
+    resolve_patterns_with_mode(cli, false)
+}
+
+fn resolve_patterns_with_mode(cli: &[String], active_mode: bool) -> Vec<String> {
+    let defaults: &[&str] = if active_mode {
+        &DEFAULT_ACTIVE_PATTERNS
+    } else {
+        &DEFAULT_PATTERNS
+    };
     let source: Vec<String> = if cli.is_empty() {
-        DEFAULT_PATTERNS.iter().map(|s| (*s).to_string()).collect()
+        defaults.iter().map(|s| (*s).to_string()).collect()
     } else {
         cli.to_vec()
     };
@@ -125,7 +153,7 @@ fn resolve_patterns(cli: &[String]) -> Vec<String> {
         }
     }
     if out.is_empty() {
-        DEFAULT_PATTERNS.iter().map(|s| (*s).to_string()).collect()
+        defaults.iter().map(|s| (*s).to_string()).collect()
     } else {
         out
     }
@@ -142,7 +170,129 @@ fn patterns_signature(patterns: &[String]) -> String {
     short_hash(&normalized.join("\n"), 8)
 }
 
-fn resolve_thread_ids(args: &Args) -> Result<Vec<String>, String> {
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        [name],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn discover_active_thread_ids(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut active_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if !table_exists(conn, "orchestration_v2_projection_threads") {
+        return Ok(Vec::new());
+    }
+    let mut latest_run_status: BTreeMap<String, String> = BTreeMap::new();
+    if table_exists(conn, "orchestration_v2_projection_runs") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT thread_id, status FROM orchestration_v2_projection_runs ORDER BY ordinal ASC, rowid ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (tid, st) in rows.flatten() {
+                    latest_run_status.insert(tid, st);
+                }
+            }
+        }
+    }
+    let mut waiting_requests: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if table_exists(conn, "orchestration_v2_projection_runtime_requests") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runtime_requests
+             WHERE resolved_at IS NULL
+               AND lower(status) NOT IN ('resolved', 'cancelled', 'canceled', 'completed', 'dismissed')",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for tid in rows.flatten() {
+                    waiting_requests.insert(tid);
+                }
+            }
+        }
+    }
+    let mut active_subagent_parents: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    if table_exists(conn, "orchestration_v2_projection_subagents") {
+        let stmt_res = conn
+            .prepare(
+                "SELECT DISTINCT thread_id FROM orchestration_v2_projection_subagents
+                 WHERE completed_at IS NULL
+                   AND lower(status) NOT IN ('completed', 'failed', 'cancelled', 'canceled', 'interrupted', 'rolled_back', 'idle')",
+            )
+            .or_else(|_| {
+                conn.prepare(
+                    "SELECT DISTINCT thread_id FROM orchestration_v2_projection_subagents
+                     WHERE lower(status) NOT IN ('completed', 'failed', 'cancelled', 'canceled', 'interrupted', 'rolled_back', 'idle')",
+                )
+            });
+        if let Ok(mut stmt) = stmt_res {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for tid in rows.flatten() {
+                    active_subagent_parents.insert(tid);
+                }
+            }
+        }
+    }
+
+    let stmt_res = conn
+        .prepare(
+            "SELECT thread_id, archived_at, deleted_at, payload_json FROM orchestration_v2_projection_threads",
+        )
+        .or_else(|_| {
+            conn.prepare("SELECT thread_id, NULL, NULL, payload_json FROM orchestration_v2_projection_threads")
+        });
+    if let Ok(mut stmt) = stmt_res {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        }) {
+            for (tid, archived_at, deleted_at, payload_json) in rows.flatten() {
+                if deleted_at.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                    continue;
+                }
+                if archived_at.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                    continue;
+                }
+                let settled = payload_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| {
+                        v.get("settledAt")
+                            .and_then(Value::as_str)
+                            .map(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or(false);
+                if settled {
+                    continue;
+                }
+                let run_active = latest_run_status
+                    .get(&tid)
+                    .map(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "running" | "waiting" | "preparing" | "queued" | "starting"
+                        )
+                    })
+                    .unwrap_or(false);
+                if run_active
+                    || waiting_requests.contains(&tid)
+                    || active_subagent_parents.contains(&tid)
+                {
+                    active_set.insert(tid);
+                }
+            }
+        }
+    }
+    Ok(active_set.into_iter().collect())
+}
+
+fn resolve_thread_ids(args: &Args, conn: &Connection) -> Result<Vec<String>, String> {
     let mut ids = Vec::new();
     for raw in &args.thread_id {
         let trimmed = raw.trim();
@@ -153,16 +303,29 @@ fn resolve_thread_ids(args: &Args) -> Result<Vec<String>, String> {
             ids.push(trimmed.to_string());
         }
     }
+    if args.active {
+        for tid in discover_active_thread_ids(conn)? {
+            if !ids.iter().any(|id| id == &tid) {
+                ids.push(tid);
+            }
+        }
+        return Ok(ids);
+    }
     if ids.is_empty() {
-        return Err("at least one non-empty --thread-id is required".to_string());
+        return Err("at least one non-empty --thread-id (or --active) is required".to_string());
     }
     Ok(ids)
 }
 
-fn default_state_path(thread_ids: &[String], patterns_sig: &str) -> PathBuf {
+fn default_state_path(active_mode: bool, thread_ids: &[String], patterns_sig: &str) -> PathBuf {
     let xdg = nonempty_env("XDG_DATA_HOME")
         .map(|v| PathBuf::from(expand_tilde(&v)))
         .unwrap_or_else(|| home_dir().join(".local/share"));
+    if active_mode {
+        return xdg
+            .join("muse-ops/error-watch")
+            .join(format!("watch-active-{patterns_sig}.json"));
+    }
     let mut ids = thread_ids.to_vec();
     ids.sort();
     ids.dedup();
@@ -178,7 +341,7 @@ fn state_file_path(args: &Args, thread_ids: &[String], patterns_sig: &str) -> Pa
     if let Some(v) = nonempty_env("MUSE_OPS_ERROR_WATCH_STATE") {
         return expand_tilde(&v);
     }
-    default_state_path(thread_ids, patterns_sig)
+    default_state_path(args.active, thread_ids, patterns_sig)
 }
 
 fn t3_db_path(args: &Args) -> PathBuf {
@@ -212,21 +375,11 @@ fn load_state(path: &Path) -> Result<WatchState, String> {
     Ok(state)
 }
 
-fn save_state(path: &Path, state: &WatchState) -> Result<(), String> {
-    create_parent_dir(path)
-        .map_err(|e| format!("failed to create state directory for {}: {e}", path.display()))?;
+fn save_state_unlocked(path: &Path, state: &WatchState) -> Result<(), String> {
     let mut json = serde_json::to_string_pretty(state)
         .map_err(|e| format!("failed to serialize state: {e}"))?;
     json.push('\n');
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    let mut file = fs::File::create(&tmp)
-        .map_err(|e| format!("failed to write state {}: {e}", tmp.display()))?;
-    file.write_all(json.as_bytes())
-        .map_err(|e| format!("failed to write state {}: {e}", tmp.display()))?;
-    file.flush()
-        .map_err(|e| format!("failed to flush state {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("failed to replace state {}: {e}", path.display()))
+    atomic_write_0600(path, json.as_bytes())
 }
 
 fn open_db(path: &Path) -> Result<Connection, String> {
@@ -401,8 +554,20 @@ fn error_kind(matched: &[String]) -> String {
     }
     for pattern in matched {
         let lower = pattern.to_lowercase();
+        if lower.contains("429") || lower.contains("rate limit") {
+            return "HTTP 429".to_string();
+        }
+    }
+    for pattern in matched {
+        let lower = pattern.to_lowercase();
         if lower.contains("502") || lower.contains("bad gateway") {
             return "HTTP 502".to_string();
+        }
+    }
+    for pattern in matched {
+        let lower = pattern.to_lowercase();
+        if lower.contains("und_err_socket") {
+            return "UND_ERR_SOCKET".to_string();
         }
     }
     matched
@@ -514,10 +679,46 @@ fn render_human(detection: &Detection) -> String {
     out
 }
 
+fn record_detections_to_inbox(args: &Args, detections: &[Detection]) {
+    if !args.to_inbox || detections.is_empty() {
+        return;
+    }
+    let events_path = crate::events::resolve_events_path(args.events_file.as_deref());
+    let tasks_dir = crate::task_store::resolve_tasks_dir(args.tasks_dir.as_deref());
+    for d in detections {
+        let summary = format!("{}: {}", d.kind, d.message);
+        let event = crate::events::CompletionEvent::new_record(
+            &d.thread_id,
+            &d.title,
+            "provider_error",
+            d.link.as_deref().unwrap_or(""),
+            "",
+            "",
+            "",
+            false,
+            Some(summary),
+            Some(d.updated_at.clone()),
+            None,
+            "error-watch",
+        );
+        match crate::events::upsert_event(&events_path, event) {
+            Ok(saved_event) => {
+                if let Err(err) =
+                    crate::task_store::record_completion_event(&tasks_dir, &saved_event)
+                {
+                    eprintln!("warning: failed to update linked task for {}: {err}", d.thread_id);
+                }
+            }
+            Err(err) => {
+                eprintln!("warning: failed to record error-watch event: {err}");
+            }
+        }
+    }
+}
+
 fn scan_once(args: &Args) -> Result<Vec<Detection>, String> {
-    let patterns = resolve_patterns(&args.pattern);
+    let patterns = resolve_patterns_with_mode(&args.pattern, args.active);
     let pattern_sig = patterns_signature(&patterns);
-    let thread_ids = resolve_thread_ids(args)?;
 
     let since_ms = match args.since.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(raw) => Some(
@@ -527,60 +728,121 @@ fn scan_once(args: &Args) -> Result<Vec<Detection>, String> {
         None => None,
     };
 
-    let state_path = state_file_path(args, &thread_ids, &pattern_sig);
-    let mut state = load_state(&state_path)?;
     let db_path = t3_db_path(args);
     let conn = open_db(&db_path)?;
+    let thread_ids = resolve_thread_ids(args, &conn)?;
+    if thread_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let state_path = state_file_path(args, &thread_ids, &pattern_sig);
 
-    let mut changed = false;
     let mut detections = Vec::new();
     let now = now_iso8601();
-    for thread_id in &thread_ids {
-        let entry_key = state_entry_key(thread_id, &pattern_sig);
-        let entry = state.entries.get(&entry_key).cloned().unwrap_or_default();
-        let threshold_ms = if let Some(ms) = since_ms {
-            Some(ms)
-        } else {
-            parse_rfc3339_millis(&entry.last_seen_at)
-        };
-        let Some(candidate) = find_latest_match(&conn, thread_id, &patterns, threshold_ms)?
-        else {
-            continue;
-        };
-        let key = format!("{}|{}", candidate.ordinal, candidate.updated_at);
-        if entry.last_key == key {
-            continue;
+    if state_path.exists() {
+        with_file_lock(&state_path, || {
+            let mut state = load_state(&state_path)?;
+            let mut changed = false;
+            for thread_id in &thread_ids {
+                let entry_key = state_entry_key(thread_id, &pattern_sig);
+                let entry = state.entries.get(&entry_key).cloned().unwrap_or_default();
+                let threshold_ms = if let Some(ms) = since_ms {
+                    Some(ms)
+                } else {
+                    parse_rfc3339_millis(&entry.last_seen_at)
+                };
+                let Some(candidate) = find_latest_match(&conn, thread_id, &patterns, threshold_ms)?
+                else {
+                    continue;
+                };
+                let key = format!("{}|{}", candidate.ordinal, candidate.updated_at);
+                if entry.last_key == key {
+                    continue;
+                }
+                let kind = error_kind(&candidate.matched_patterns);
+                let detection = Detection {
+                    thread_id: thread_id.clone(),
+                    title: candidate
+                        .title
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| thread_id.clone()),
+                    ordinal: candidate.ordinal,
+                    updated_at: candidate.updated_at.clone(),
+                    kind: kind.clone(),
+                    matched_patterns: candidate.matched_patterns,
+                    message: candidate.message,
+                    link: candidate.link,
+                };
+                state.entries.insert(
+                    entry_key,
+                    ThreadWatchState {
+                        last_key: key,
+                        last_seen_at: candidate.updated_at,
+                        last_notified_at: now.clone(),
+                        last_kind: kind,
+                    },
+                );
+                changed = true;
+                detections.push(detection);
+            }
+            if changed {
+                save_state_unlocked(&state_path, &state)?;
+            }
+            Ok(())
+        })?;
+    } else {
+        // Check DB first before creating state dir/lock so silent non-matching scans
+        // do not create empty state files or directories (preserving existing test expectations).
+        let mut pending_candidates: Vec<(String, String, Candidate)> = Vec::new();
+        for thread_id in &thread_ids {
+            let entry_key = state_entry_key(thread_id, &pattern_sig);
+            if let Some(candidate) = find_latest_match(&conn, thread_id, &patterns, since_ms)? {
+                pending_candidates.push((thread_id.clone(), entry_key, candidate));
+            }
         }
-        let kind = error_kind(&candidate.matched_patterns);
-        let detection = Detection {
-            thread_id: thread_id.clone(),
-            title: candidate
-                .title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| thread_id.clone()),
-            ordinal: candidate.ordinal,
-            updated_at: candidate.updated_at.clone(),
-            kind: kind.clone(),
-            matched_patterns: candidate.matched_patterns,
-            message: candidate.message,
-            link: candidate.link,
-        };
-        state.entries.insert(
-            entry_key,
-            ThreadWatchState {
-                last_key: key,
-                last_seen_at: candidate.updated_at,
-                last_notified_at: now.clone(),
-                last_kind: kind,
-            },
-        );
-        changed = true;
-        detections.push(detection);
+        if !pending_candidates.is_empty() {
+            with_file_lock(&state_path, || {
+                let mut state = load_state(&state_path)?;
+                let mut changed = false;
+                for (thread_id, entry_key, candidate) in pending_candidates {
+                    let entry = state.entries.get(&entry_key).cloned().unwrap_or_default();
+                    let key = format!("{}|{}", candidate.ordinal, candidate.updated_at);
+                    if entry.last_key == key {
+                        continue;
+                    }
+                    let kind = error_kind(&candidate.matched_patterns);
+                    let detection = Detection {
+                        thread_id: thread_id.clone(),
+                        title: candidate
+                            .title
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| thread_id),
+                        ordinal: candidate.ordinal,
+                        updated_at: candidate.updated_at.clone(),
+                        kind: kind.clone(),
+                        matched_patterns: candidate.matched_patterns,
+                        message: candidate.message,
+                        link: candidate.link,
+                    };
+                    state.entries.insert(
+                        entry_key,
+                        ThreadWatchState {
+                            last_key: key,
+                            last_seen_at: candidate.updated_at,
+                            last_notified_at: now.clone(),
+                            last_kind: kind,
+                        },
+                    );
+                    changed = true;
+                    detections.push(detection);
+                }
+                if changed {
+                    save_state_unlocked(&state_path, &state)?;
+                }
+                Ok(())
+            })?;
+        }
     }
-
-    if changed {
-        save_state(&state_path, &state)?;
-    }
+    record_detections_to_inbox(args, &detections);
     Ok(detections)
 }
 

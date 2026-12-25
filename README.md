@@ -93,7 +93,9 @@ T3 Code の 1 スレッドを検知専用で監視します。終了時はイベ
 | `THREAD_WATCH_SUMMARIZE` | `--summarize` / `--no-summarize` | 任意 | **無効** | `1`/`true` または `--summarize` でイベント保存用の要約を任意有効化。既定は検知専用で LLM を呼ばない |
 | `MUSE_OPS_EVENTS_FILE` | `--events-file` | 任意 | `~/.local/share/muse-ops/events.jsonl` | 完了イベント保存先 |
 
-- 実行中・承認待ち（`pendingRequestCount > 0` / `waitingForInput`）・一時的な CLI 異常時は無出力で exit 0
+- 実行中・一時的な CLI 異常時は無出力で exit 0
+- 承認待ち・質問待ち（`pendingRequestCount > 0` / `waitingForInput` / DB の未解決 runtime request）を検知すると、`status=needs_approval` のイベントを `events.jsonl` へ1回だけ記録します（cron は pause せず、`t3_watch_wait_<THREAD_ID>.marker` で重複抑止。待機解除時に同マーカーを削除）。gateway plugin は専用プロンプトで対談役を wake します
+- `pendingBackgroundTasks > 0` または DB 上で稼働中サブエージェントがある場合は、親スレッドが `completed` でも終了と誤検知しません
 - `completed|failed|cancelled|interrupted|rolled_back` でイベントを記録し、cron job を pause。`t3_watch_done_<THREAD_ID>.marker` で重複を防止
 - **stdout には常に何も出力しません**。cron の `--deliver` が残っていても空出力なので Discord へ二重通知されません
 - イベント記録に失敗した場合はマーカーを書かず、次回 cron tick で再試行します
@@ -117,8 +119,12 @@ T3 Code の状態 DB（既定 `~/.t3/userdata/statev2.sqlite`）にある `error
 
 | 環境変数 | CLI 引数 | 必須/任意 | 既定値 | 説明 |
 |---|---|---|---|---|
-| — | `--thread-id <id>` | 必須（複数指定可） | なし | 監視対象の T3 Code スレッド ID。`--thread-id a --thread-id b` のように繰り返す |
-| — | `--pattern <str>` | 任意（複数指定可） | `503`, `Service Unavailable` | 大文字小文字を無視した部分一致パターン。指定時は既定パターンを置き換える（例: `--pattern 502`） |
+| — | `--thread-id <id>` | 任意（`--active` 時は省略可） | なし | 監視対象の T3 Code スレッド ID。`--thread-id a --thread-id b` のように繰り返す |
+| — | `--active` | 任意 | `false` | T3 state DB から running/waiting 等の全アクティブスレッドを自動抽出して単一 cron で一括監視（既定パターンに `502` / `429` / `UND_ERR_SOCKET` を追加） |
+| — | `--to-inbox` | 任意 | `false` | 検知を `events.jsonl` へ `source=error-watch` / `status=provider_error` で記録し、紐づく task の `log.jsonl` も更新して対談役 wake 対象にする |
+| — | `--events-file <path>` | 任意 | `$MUSE_OPS_EVENTS_FILE` → `~/.local/share/muse-ops/events.jsonl` | `--to-inbox` の記録先 |
+| — | `--tasks-dir <path>` | 任意 | `~/.local/share/muse-ops/tasks` | `--to-inbox` で task ログを更新する task_store ルート |
+| — | `--pattern <str>` | 任意（複数指定可） | `503`, `Service Unavailable`（`--active` 時は上記5種） | 大文字小文字を無視した部分一致パターン。指定時は既定パターンを置き換える（例: `--pattern 502`） |
 | — | `--since <ISO8601>` | 任意 | 状態ファイルの `lastSeenAt` | 指定時刻以降（`>=`、境界含む）の項目のみ対象。初回に過去のエラーを通知したくない場合に使う |
 | `MUSE_OPS_ERROR_WATCH_STATE` | `--state-file <path>` | 任意 | `$XDG_DATA_HOME/muse-ops/error-watch/watch-<threadhash>-<patternhash>.json` | 重複防止状態ファイル。明示時は1ファイルにスレッド×パターン別エントリを保存 |
 | — | `--once` | 任意 | 単回スキャン | cron 向けに1回スキャンして終了（未指定でも単回スキャン） |
@@ -139,6 +145,9 @@ muse-ops error-watch \
   --thread-id '<thread-id-1>' --thread-id '<thread-id-2>' \
   --pattern 503 --pattern 'Service Unavailable' --pattern 502 \
   --since 2026-12-25T00:00:00Z --once --json
+
+# 全アクティブスレッド一括監視 + inbox/task log 連携（単一 cron で運用）
+muse-ops error-watch --active --to-inbox --once --json
 
 # Hermes cron 登録例: 薄いラッパーに引数を埋め込み、1分毎に no-agent 実行
 # ~/.hermes/scripts/muse-ops-error-watch-<name>.sh:
@@ -348,11 +357,11 @@ muse-ops inbox dismiss <threadId> --reason "重複通知"
 
 ### watchdog → inbox → 対談役 wake（Hermes gateway plugin）
 
-`muse-ops thread-watch` は検知専用でイベントを記録し、Hermes gateway plugin `t3-thread-watch` が未処理イベントを監視して、対象の Discord DM セッションへ `ctx.inject_message(origin=...)` で内部プロンプトを注入します（platform `discord`, chat_id `1585448561074770030`, `chat_type=dm`）。
+`muse-ops thread-watch` は検知専用でイベントを記録し、Hermes gateway plugin `t3-thread-watch` が未処理イベントを監視して、対象の Discord DM セッションへ `ctx.inject_message(origin=...)` で内部プロンプトを注入します（platform `discord`, chat_id `<DISCORD_CHAT_ID>`, user_id `<DISCORD_USER_ID>`, `chat_type=dm`）。
 
 1. cron watcher（`thread-watch`）が T3 完了を検知 → `events.jsonl` にイベント記録（`event_id` 決定的ハッシュ, `source=watcher`, `injected=false`, `state=unprocessed`）、cron pause。stdout なし。
 2. gateway plugin のバックグラウンド monitor が `muse-ops inbox pending --json` を定期実行（既定5秒、`T3_WAKE_POLL_SECONDS` / plugin設定 `poll_seconds`）。
-3. 未処理・未投入イベントごとに `ctx.inject_message(注入文, origin={platform: discord, chat_id: 1585448561074770030, chat_type: dm, user_id: ...})` を呼ぶ。
+3. 未処理・未投入イベントごとに `ctx.inject_message(注入文, origin={platform: discord, chat_id: <DISCORD_CHAT_ID>, chat_type: dm, user_id: <DISCORD_USER_ID>})` を呼ぶ（`discord_chat_id` / `discord_user_id` 未設定時は明示警告を出して安全にスキップ）。
 4. `True` が返った場合のみ `muse-ops inbox mark-injected <eventId>` で `injected=true` を永続化（`event_id` 単位で二重注入防止）。
 5. `False` または例外なら `muse-ops inbox mark-injection-failed <eventId>` を記録し、`injected=false` のまま未処理を保持して次回 poll で再試行。対談役 busy 時は gateway の queue/steering に任せる。
 6. gateway 再起動後も `events.jsonl` の未処理・未投入イベントを同じ `inbox pending` から拾い直す。
@@ -372,7 +381,7 @@ muse-ops inbox mark-injection-failed <eventId> --error "..."  # 失敗記録（�
 
 **Live適用（未適用の成果物。gateway設定は自動変更しません）**:
 ```bash
-cd /home/parumezatizu/project/haribote-muse
+cd ~/project/haribote-muse
 cargo build --release
 install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
 
@@ -386,8 +395,10 @@ scripts/install-t3-thread-watch-plugin.sh install
 #   entries:
 #     t3-thread-watch:
 #       allow_gateway_injection: true
-#       discord_chat_id: "1585448561074770030"
-#       poll_seconds: 5
+#       settings:
+#         discord_chat_id: "<DISCORD_CHAT_ID>"
+#         discord_user_id: "<DISCORD_USER_ID>"
+#         poll_seconds: 5
 
 # 反映（gateway再起動。起動時にloop内でpluginがロードされ background task が開始する）
 hermes gateway restart
@@ -419,11 +430,26 @@ T3 Code サービスの死活を監視し、平常時は無出力、ダウン時
 | `STATE_DIR` | `--state-dir` | 任意 | `$HERMES_HOME/cache` | `STATE_PATH` 未指定時の保存先ディレクトリ |
 | `HERMES_HOME` | `--hermes-home` | 任意 | `~/.hermes` | `STATE_DIR` 未指定時の基準ディレクトリ |
 | `SYSTEMCTL_BIN` | `--systemctl-bin` | 任意 | `systemctl` | `systemctl` コマンドのパス |
+| — | `--config <path>` | 任意 | なし | 複数サービス設定 JSON（`{"services":[{"name","unit","url"}]}` または配列）。`unit` のみ / `url` のみも可 |
+| — | `--target name:unit:url` | 任意（複数指定可） | なし | CLI からマルチターゲットを追加（`unit` または `url` は空可。例: `web::http://127.0.0.1:8080/`） |
+| — | `--json` | 任意 | `false` | 各ターゲット状態と遷移を JSON で出力 |
 
-- `systemctl --user is-active <service>` と HTTP GET（2xx/3xx）の両方が正常なら healthy
+- 単体モード（`--config` / `--target` なし）: `systemctl --user is-active <service>` と HTTP GET（2xx/3xx）の両方が正常なら healthy（従来通り、既定 state は `t3_service_watch_state.json`）
+- マルチモード: 全ターゲットを1回の実行・1つの state JSON（既定 `t3_services_watch_state.json`、`0700`/`0600` + `flock` + atomic write）で監視し、healthy↔down 遷移時のみ通知
 
 ```bash
+# 従来の単体監視
 scripts/muse-ops-service-watch.sh
+
+# 複数サービス設定例 ~/.config/muse-ops/services.json
+# {
+#   "services": [
+#     {"name": "t3code", "unit": "t3code.service", "url": "http://127.0.0.1:3773/"},
+#     {"name": "memory", "unit": "t3-memory-daemon.service", "url": "http://127.0.0.1:18796/health"},
+#     {"name": "dashboard", "unit": "hermes-dashboard.service", "url": ""}
+#   ]
+# }
+muse-ops service-watch --config ~/.config/muse-ops/services.json --json
 ```
 
 ### `muse-ops tailnet-forward`
@@ -477,6 +503,119 @@ muse-ops discord-profile --dry-run
 hermes cron create "every 1m" --name "muse-discord-profile-usage" --no-agent \
   --script muse-ops-discord-profile-usage.sh --no-wrap-response --catch-up off
 ```
+
+### `muse-ops thread-watch-gc`（終了済み watcher の自動 GC）
+
+古い `paused` な `t3-watch-*` cron ジョブ、対応する `t3_watch_auto_*.sh`、完了/待機マーカーを安全に掃除します。
+
+| CLI 引数 | 既定値 | 説明 |
+|---|---|---|
+| `--older-than-days <N>` | `7` | この日数以上経過した paused ジョブ / 孤立スクリプト / マーカーを対象にする |
+| `--dry-run` | `false` | 削除予定だけを表示し、cron・スクリプト・マーカーを変更しない |
+| `--json` | `false` | `removedCronJobs` / `removedScripts` / `removedMarkers` / `skippedProtected` / `skippedRecent` を JSON 出力 |
+| `--hermes-home` / `--hermes-bin` / `--state-dir` / `--events-file` / `--t3-db` / `--now` | 各既定 | テスト・分離実行用の上書き |
+
+- 保護対象: 稼働中（enabled / 非 paused）の cron が使うスクリプト・スレッド、未処理の `events.jsonl` イベントに紐づくスレッド、T3 state DB 上で running/waiting 等のアクティブスレッド。保護したものは `skippedProtected` に理由付きで記録します。
+
+### `muse-ops verify-thread`（親検証の決定論的 CLI）
+
+T3 SQLite を読み取り専用で集計し、虚偽完了・成果物実在・Linux 制約を機械検証します。
+
+```bash
+muse-ops verify-thread <thread-id> \
+  [--task <task-id>] [--check-path <path> ...] [--check-commit <sha> ...] \
+  [--linux-only] [--record] [--json] [--t3-db <path>] [--tasks-dir <path>]
+```
+
+- 集計: `file_change` 件数、`command_execution` 件数、`error`/`terminal_failure` 件数、実行開始時刻（最古 run の `requested_at` / スレッド作成時刻）、worktree、`git status --short`
+- `file_change == 0 && command_execution == 0` の場合は `verdict: "SUSPECT_FALSE_REPORT"`（exit 1）
+- `--check-path`: 実在・サイズ・mtime（実行開始後か）・SHA256 を検査
+- `--check-commit`: `git cat-file -t <sha>` が `commit` であることを検査
+- `--linux-only`: スレッドの turn item / message 履歴から `C:\` パスや tailnet IP への SSH 痕跡を検査し、違反があれば `FAIL`
+- `--record`: 紐づく task（または `--task` 指定タスク）の `artifacts.json` と `log.jsonl` に検証結果を追記
+- exit code: `0` = PASS、`1` = FAIL / SUSPECT_FALSE_REPORT、`2` = 引数・DB・収集エラー
+
+### `muse-ops capacity [--json]`（並列実行・クォータ保護ゲート）
+
+T3 state DB のアクティブスレッド・稼働中サブエージェント数と、クォータスナップショット（既定 `~/.t3/quota-plugin/snapshot.json`、`--quota-snapshot` / `--quota-url` で上書き）を集約し、並列実行の可否を返します。
+
+- 主なフィールド: `activeThreads`, `activeGeminiThreads`, `activeSubagents`, `maxParallel`（既定 2）, `lowQuotaPercent`（既定 15）, `quota`, `geminiMinRemainingPercent`, `allowParallel`, `reasons`, `recommended {action, fallbackModel, message}`
+- `activeGeminiThreads >= maxParallel` または Gemini 残量 `<= lowQuotaPercent` または provider status 異常で `allowParallel: false` とし、`serialize` / `fallback_deepseek` / `serialize_or_fallback`（fallback 例: `opencode-go/deepseek-v4.1-flash`）を返します。スナップショットが無い場合は警告付きでクォータ判定をスキップします。
+
+### `muse-ops stats [--days N] [--json]`（運用テレメトリ集計）
+
+`events.jsonl`・`task_store`・T3 SQLite から、期間内（既定7日、`--now` で基準時刻を上書き可）のモデル別完了率、503/429 エラー率、平均所要時間、イベントの verify/dismiss 率、未検証滞留時間、タスクの blocked/stale/受入条件進捗をローカル集計します。`--events-file` / `--tasks-dir` / `--t3-db` で対象を上書きできます。
+
+### `muse-ops sanitize-check`（公開前サニタイズ検査）
+
+追跡ファイル（または `--path` / `--include-untracked`）を走査し、個人ホームパス、17〜20桁の Discord snowflake ID、tailnet CGNAT / プライベート LAN IP、API キー・Discord webhook URL・秘密鍵 PEM を検出します。
+
+```bash
+cargo run --quiet -- sanitize-check --root . --include-untracked --json
+# ok=true / findings=[] なら exit 0、検出時は exit 1
+```
+
+- プレースホルダ表記（`<DISCORD_CHAT_ID>`, `<DISCORD_USER_ID>`, `~/project/...`, `/home/<user>/...`, `<tailnet-ipv4>` 等）は許可されます。
+- `Cargo.lock` のチェックサム等は誤検知しないよう snowflake 検査から除外しています。
+
+### 統合ブランチ（P0/P1）の live 導入手順とロールバック
+
+**このリポジトリでの実装・テスト・コミットは live 環境（`~/.local/bin/muse-ops`、`~/.hermes/plugins`、scripts、cron、config、実データ）を変更しません。** 適用は親の最終確認後に以下を実行します。
+
+```bash
+# 1) 現行 live のバックアップ（タイムスタンプ付き）
+TS=$(date +%Y%m%d-%H%M%S)
+cp -a ~/.local/bin/muse-ops ~/.local/bin/muse-ops.bak-$TS
+cp -a ~/.hermes/plugins/t3-thread-watch ~/.hermes/plugins/t3-thread-watch.bak-$TS 2>/dev/null || true
+
+# 2) 検証
+cd ~/project/haribote-muse
+cargo test
+python3 -m unittest -v tests/plugin/test_t3_thread_watch.py
+cargo run --quiet -- sanitize-check --root . --include-untracked --json
+
+# 3) バイナリとプラグインを配備（config.yaml は自動変更しない）
+cargo build --release
+install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
+bash scripts/install-t3-thread-watch-plugin.sh install
+
+# 4) ~/.hermes/config.yaml の plugins.entries.t3-thread-watch に設定が入っていることを確認
+#    （実IDはconfig側に置き、repoへ書かない）
+#    plugins:
+#      enabled: [t3-thread-watch]
+#      entries:
+#        t3-thread-watch:
+#          allow_gateway_injection: true
+#          settings:
+#            discord_chat_id: "<DISCORD_CHAT_ID>"
+#            discord_user_id: "<DISCORD_USER_ID>"
+#            poll_seconds: 5
+
+# 5) 反映と疎通確認
+hermes gateway restart
+diff -u ~/.hermes/plugins/t3-thread-watch/__init__.py plugins/t3-thread-watch/__init__.py
+muse-ops capacity --json
+muse-ops stats --days 7 --json
+muse-ops sanitize-check --root . --include-untracked --json
+muse-ops thread-watch-gc --older-than-days 7 --dry-run --json
+```
+
+- データ互換: `events.jsonl` / `todo.json` / `todo-cache.json` / `service-watch` state / `error-watch` state / `task_store` の既存 JSON/JSONL 形式は維持し、次回書き込み時に `0700` ディレクトリ・`0600` ファイルへ統一されます（初回適用前に必要なら `~/.local/share/muse-ops/` と `~/.config/muse-ops/` をバックアップしてください）。
+- P0-1 の live ドリフト解消: `scripts/install-t3-thread-watch-plugin.sh install` 実行後、live plugin と `plugins/t3-thread-watch/__init__.py` の差分はゼロになります（Discord ID は `DEFAULT_DISCORD_*` ではなく config / 環境変数で指定）。
+- 旧 per-thread `error-watch` cron / 単発ラッパーは、`muse-ops error-watch --active --to-inbox --once` の単一 cron へ移行後、`muse-ops thread-watch-gc --dry-run` で確認しながら整理します。
+
+**ロールバック手順**:
+
+```bash
+# plugin をバックアップから戻す
+bash scripts/install-t3-thread-watch-plugin.sh rollback ~/.hermes/plugins/t3-thread-watch.bak-<TIMESTAMP>
+# バイナリを旧版へ戻す
+cp -a ~/.local/bin/muse-ops.bak-<TIMESTAMP> ~/.local/bin/muse-ops
+# gateway 再起動
+hermes gateway restart
+```
+
+- 新サブコマンド（`thread-watch-gc` / `verify-thread` / `capacity` / `stats` / `sanitize-check`）は追加のみで、旧バイナリへ戻しても既存データの読み取り・既存 CLI は継続利用できます。新形式の state JSON（マルチ `service-watch` 等）を旧バイナリで読む場合は使用しないでください。
 
 ## 関連リポジトリ
 

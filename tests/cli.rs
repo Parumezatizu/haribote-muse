@@ -56,6 +56,11 @@ fn help_works_for_root_and_subcommands() {
         vec!["task", "sync", "--help"],
         vec!["task", "migrate", "--help"],
         vec!["error-watch", "--help"],
+        vec!["sanitize-check", "--help"],
+        vec!["thread-watch-gc", "--help"],
+        vec!["verify-thread", "--help"],
+        vec!["capacity", "--help"],
+        vec!["stats", "--help"],
     ] {
         let out = Command::new(bin()).args(&args).output().unwrap();
         assert!(out.status.success(), "args={args:?}");

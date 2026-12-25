@@ -8,8 +8,7 @@
 //! - `artifacts.json` evidence list (path, sizeBytes, sha256, verifiedAt, verdict, note)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,7 +19,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::todo::{load_manual_store, parse_rfc3339_epoch};
-use crate::util::{expand_tilde, json_truthy, nonempty_env, now_iso8601};
+use crate::util::{
+    append_locked_0600, atomic_write_0600, ensure_private_dir, expand_tilde, json_truthy,
+    nonempty_env, now_iso8601, with_file_lock,
+};
 
 pub const TASK_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_STALE_AFTER_DAYS: u64 = 14;
@@ -314,69 +316,21 @@ fn generate_task_id(tasks_dir: &Path) -> String {
     }
 }
 
-fn set_dir_mode_0700(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-    }
-}
-
-fn ensure_private_dir(path: &Path) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
-    set_dir_mode_0700(path);
-    Ok(())
-}
-
-/// Atomically write `content` to `path` via a temp file + rename, mode 0600.
+/// Atomically write `content` to `path` via a temp file + rename, mode 0600 (`0700` parent dir).
 pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            ensure_private_dir(parent)?;
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let file_name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_string());
-    let tmp = path.with_file_name(format!(
-        ".{file_name}.tmp-{}-{nanos}",
-        std::process::id()
-    ));
-    let write_result = (|| -> Result<(), String> {
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp)
-            .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-        file.write_all(content)
-            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-        file.flush()
-            .map_err(|e| format!("failed to flush {}: {e}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("failed to sync {}: {e}", tmp.display()))?;
-        drop(file);
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("failed to replace {}: {e}", path.display()))
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_result
+    atomic_write_0600(path, content)
+}
+
+pub fn store_lock_path(tasks_dir: &Path) -> PathBuf {
+    tasks_dir.join(".store.lock")
+}
+
+pub fn with_task_lock<T, F>(tasks_dir: &Path, id: &str, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    let path = task_json_path(tasks_dir, id)?;
+    with_file_lock(&path, f)
 }
 
 pub fn task_dir(tasks_dir: &Path, id: &str) -> Result<PathBuf, String> {
@@ -486,32 +440,10 @@ pub fn save_artifacts(tasks_dir: &Path, id: &str, artifacts: &[Artifact]) -> Res
 
 pub fn append_log(tasks_dir: &Path, id: &str, entry: &LogEntry) -> Result<(), String> {
     let path = log_path(tasks_dir, id)?;
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
     let mut line = serde_json::to_string(entry)
         .map_err(|e| format!("failed to serialize log entry: {e}"))?;
     line.push('\n');
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&path)
-        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    file.write_all(line.as_bytes())
-        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    file.flush()
-        .map_err(|e| format!("failed to flush {}: {e}", path.display()))?;
-    Ok(())
+    append_locked_0600(&path, line.as_bytes())
 }
 
 pub fn load_log(tasks_dir: &Path, id: &str) -> Result<Vec<LogEntry>, String> {
@@ -688,78 +620,80 @@ pub fn create_task(
             "invalid status '{status}' (expected backlog|active|waiting|blocked|done|archived)"
         ));
     }
-    let id = match input.id {
-        Some(v) if !v.trim().is_empty() => {
-            validate_task_id(&v)?;
-            v.trim().to_string()
+    with_file_lock(&store_lock_path(tasks_dir), || {
+        let id = match input.id {
+            Some(v) if !v.trim().is_empty() => {
+                validate_task_id(&v)?;
+                v.trim().to_string()
+            }
+            _ => generate_task_id(tasks_dir),
+        };
+        let dir = task_dir(tasks_dir, &id)?;
+        if dir.exists() {
+            return Err(format!("task id '{id}' already exists"));
         }
-        _ => generate_task_id(tasks_dir),
-    };
-    let dir = task_dir(tasks_dir, &id)?;
-    if dir.exists() {
-        return Err(format!("task id '{id}' already exists"));
-    }
-    let ts = now_with_optional(now);
-    let acceptance = input
-        .acceptance
-        .into_iter()
-        .enumerate()
-        .filter(|(_, text)| !text.trim().is_empty())
-        .map(|(idx, text)| AcceptanceItem {
-            id: format!("ac-{}", idx + 1),
-            text: text.trim().to_string(),
-            status: "pending".to_string(),
-            evidence: String::new(),
-        })
-        .collect();
-    let task = TaskRecord {
-        schema_version: TASK_SCHEMA_VERSION,
-        id,
-        title,
-        project: if input.project.trim().is_empty() {
-            "general".to_string()
-        } else {
-            input.project.trim().to_string()
-        },
-        project_id: String::new(),
-        status: status.clone(),
-        source: default_task_source(),
-        model: String::new(),
-        created_at: ts.clone(),
-        updated_at: ts.clone(),
-        last_activity_at: ts.clone(),
-        closed_at: if status == "done" { Some(ts.clone()) } else { None },
-        archived_at: if status == "archived" { Some(ts.clone()) } else { None },
-        stale_after_days: input
-            .stale_after_days
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_STALE_AFTER_DAYS),
-        thread_ids: input
-            .thread_ids
+        let ts = now_with_optional(now);
+        let acceptance = input
+            .acceptance
             .into_iter()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .collect(),
-        constraints: input
-            .constraints
-            .into_iter()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .collect(),
-        acceptance,
-        links: input
-            .links
-            .into_iter()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .collect(),
-        owner: input.owner.trim().to_string(),
-        note: input.note.trim().to_string(),
-        t3_synced_updated_at: None,
-        t3_synced_status: None,
-    };
-    write_new_task_files(tasks_dir, &task, &input.brief)?;
-    Ok(task)
+            .enumerate()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(idx, text)| AcceptanceItem {
+                id: format!("ac-{}", idx + 1),
+                text: text.trim().to_string(),
+                status: "pending".to_string(),
+                evidence: String::new(),
+            })
+            .collect();
+        let task = TaskRecord {
+            schema_version: TASK_SCHEMA_VERSION,
+            id,
+            title,
+            project: if input.project.trim().is_empty() {
+                "general".to_string()
+            } else {
+                input.project.trim().to_string()
+            },
+            project_id: String::new(),
+            status: status.clone(),
+            source: default_task_source(),
+            model: String::new(),
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+            last_activity_at: ts.clone(),
+            closed_at: if status == "done" { Some(ts.clone()) } else { None },
+            archived_at: if status == "archived" { Some(ts.clone()) } else { None },
+            stale_after_days: input
+                .stale_after_days
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_STALE_AFTER_DAYS),
+            thread_ids: input
+                .thread_ids
+                .into_iter()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .collect(),
+            constraints: input
+                .constraints
+                .into_iter()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .collect(),
+            acceptance,
+            links: input
+                .links
+                .into_iter()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .collect(),
+            owner: input.owner.trim().to_string(),
+            note: input.note.trim().to_string(),
+            t3_synced_updated_at: None,
+            t3_synced_status: None,
+        };
+        write_new_task_files(tasks_dir, &task, &input.brief)?;
+        Ok(task)
+    })
 }
 
 pub fn touch_task(
@@ -769,24 +703,29 @@ pub fn touch_task(
     message: &str,
     details: Option<Value>,
 ) -> Result<TaskRecord, String> {
-    let mut task = load_task(tasks_dir, id)?;
-    let now = now_iso8601();
-    task.updated_at = now.clone();
-    task.last_activity_at = now.clone();
-    save_task(tasks_dir, &task)?;
-    refresh_rendered_brief(tasks_dir, &task)?;
-    append_log(
-        tasks_dir,
-        &task.id,
-        &LogEntry {
-            timestamp: now,
-            kind: kind.to_string(),
-            message: message.to_string(),
-            thread_id: None,
-            details,
-        },
-    )?;
-    Ok(task)
+    if !task_json_path(tasks_dir, id)?.exists() {
+        return Err(format!("task '{}' not found", id.trim()));
+    }
+    with_task_lock(tasks_dir, id, || {
+        let mut task = load_task(tasks_dir, id)?;
+        let now = now_iso8601();
+        task.updated_at = now.clone();
+        task.last_activity_at = now.clone();
+        save_task(tasks_dir, &task)?;
+        refresh_rendered_brief(tasks_dir, &task)?;
+        append_log(
+            tasks_dir,
+            &task.id,
+            &LogEntry {
+                timestamp: now,
+                kind: kind.to_string(),
+                message: message.to_string(),
+                thread_id: None,
+                details,
+            },
+        )?;
+        Ok(task)
+    })
 }
 
 pub fn append_note(tasks_dir: &Path, id: &str, text: &str) -> Result<TaskRecord, String> {
@@ -794,25 +733,30 @@ pub fn append_note(tasks_dir: &Path, id: &str, text: &str) -> Result<TaskRecord,
     if text.is_empty() {
         return Err("note text must not be empty".to_string());
     }
-    let mut task = load_task(tasks_dir, id)?;
-    let now = now_iso8601();
-    task.updated_at = now.clone();
-    task.last_activity_at = now.clone();
-    task.note = text.to_string();
-    save_task(tasks_dir, &task)?;
-    refresh_rendered_brief(tasks_dir, &task)?;
-    append_log(
-        tasks_dir,
-        &task.id,
-        &LogEntry {
-            timestamp: now,
-            kind: "note".to_string(),
-            message: text.to_string(),
-            thread_id: None,
-            details: None,
-        },
-    )?;
-    Ok(task)
+    if !task_json_path(tasks_dir, id)?.exists() {
+        return Err(format!("task '{}' not found", id.trim()));
+    }
+    with_task_lock(tasks_dir, id, || {
+        let mut task = load_task(tasks_dir, id)?;
+        let now = now_iso8601();
+        task.updated_at = now.clone();
+        task.last_activity_at = now.clone();
+        task.note = text.to_string();
+        save_task(tasks_dir, &task)?;
+        refresh_rendered_brief(tasks_dir, &task)?;
+        append_log(
+            tasks_dir,
+            &task.id,
+            &LogEntry {
+                timestamp: now,
+                kind: "note".to_string(),
+                message: text.to_string(),
+                thread_id: None,
+                details: None,
+            },
+        )?;
+        Ok(task)
+    })
 }
 
 pub fn file_sha256_and_size(path: &Path) -> Result<(u64, String), String> {
@@ -839,107 +783,117 @@ pub fn verify_task(tasks_dir: &Path, input: VerifyInput) -> Result<(TaskRecord, 
             "invalid verdict '{verdict}' (expected pass|fail|unverified|blocked)"
         ));
     }
-    let path_text = input.path.trim();
+    let path_text = input.path.trim().to_string();
     if path_text.is_empty() {
         return Err("artifact path must not be empty".to_string());
     }
-    let mut task = load_task(tasks_dir, &input.id)?;
-    let now = now_iso8601();
-    let resolved = expand_tilde(path_text);
-    let (size_bytes, sha256) = if resolved.is_file() {
-        let (size, sha) = file_sha256_and_size(&resolved)?;
-        (
-            input.size_override.unwrap_or(size),
-            input.sha256_override.unwrap_or(sha),
-        )
-    } else {
-        if verdict == "pass" && input.sha256_override.is_none() && input.size_override.is_none() {
-            return Err(format!(
-                "artifact path '{}' does not exist (cannot verify pass without a real file)",
-                path_text
-            ));
-        }
-        (
-            input.size_override.unwrap_or(0),
-            input.sha256_override.unwrap_or_default(),
-        )
-    };
-    let artifact = Artifact {
-        path: path_text.to_string(),
-        size_bytes,
-        sha256,
-        verified_at: now.clone(),
-        verdict: verdict.clone(),
-        note: input.note.trim().to_string(),
-    };
-    let mut artifacts = load_artifacts(tasks_dir, &task.id)?;
-    artifacts.push(artifact.clone());
-    save_artifacts(tasks_dir, &task.id, &artifacts)?;
-    task.updated_at = now.clone();
-    task.last_activity_at = now.clone();
-    if let Some(ac_id) = input.acceptance_id.as_deref().filter(|v| !v.trim().is_empty()) {
-        let ac = task
-            .acceptance
-            .iter_mut()
-            .find(|a| a.id == ac_id.trim())
-            .ok_or_else(|| format!("acceptance item '{ac_id}' not found"))?;
-        ac.status = verdict.clone();
-        if let Some(ev) = input.evidence.as_deref().filter(|v| !v.trim().is_empty()) {
-            ac.evidence = ev.trim().to_string();
-        } else {
-            ac.evidence = format!("{} ({} artifact)", path_text, verdict);
-        }
+    if !task_json_path(tasks_dir, &input.id)?.exists() {
+        return Err(format!("task '{}' not found", input.id.trim()));
     }
-    save_task(tasks_dir, &task)?;
-    refresh_rendered_brief(tasks_dir, &task)?;
-    append_log(
-        tasks_dir,
-        &task.id,
-        &LogEntry {
-            timestamp: now,
-            kind: "verify".to_string(),
-            message: if input.note.trim().is_empty() {
-                format!("verify {verdict}: {path_text}")
+    with_task_lock(tasks_dir, &input.id, || {
+        let mut task = load_task(tasks_dir, &input.id)?;
+        let now = now_iso8601();
+        let resolved = expand_tilde(&path_text);
+        let (size_bytes, sha256) = if resolved.is_file() {
+            let (size, sha) = file_sha256_and_size(&resolved)?;
+            (
+                input.size_override.unwrap_or(size),
+                input.sha256_override.unwrap_or(sha),
+            )
+        } else {
+            if verdict == "pass" && input.sha256_override.is_none() && input.size_override.is_none() {
+                return Err(format!(
+                    "artifact path '{}' does not exist (cannot verify pass without a real file)",
+                    path_text
+                ));
+            }
+            (
+                input.size_override.unwrap_or(0),
+                input.sha256_override.unwrap_or_default(),
+            )
+        };
+        let artifact = Artifact {
+            path: path_text.clone(),
+            size_bytes,
+            sha256,
+            verified_at: now.clone(),
+            verdict: verdict.clone(),
+            note: input.note.trim().to_string(),
+        };
+        let mut artifacts = load_artifacts(tasks_dir, &task.id)?;
+        artifacts.push(artifact.clone());
+        save_artifacts(tasks_dir, &task.id, &artifacts)?;
+        task.updated_at = now.clone();
+        task.last_activity_at = now.clone();
+        if let Some(ac_id) = input.acceptance_id.as_deref().filter(|v| !v.trim().is_empty()) {
+            let ac = task
+                .acceptance
+                .iter_mut()
+                .find(|a| a.id == ac_id.trim())
+                .ok_or_else(|| format!("acceptance item '{ac_id}' not found"))?;
+            ac.status = verdict.clone();
+            if let Some(ev) = input.evidence.as_deref().filter(|v| !v.trim().is_empty()) {
+                ac.evidence = ev.trim().to_string();
             } else {
-                format!("verify {verdict}: {path_text} — {}", input.note.trim())
+                ac.evidence = format!("{} ({} artifact)", path_text, verdict);
+            }
+        }
+        save_task(tasks_dir, &task)?;
+        refresh_rendered_brief(tasks_dir, &task)?;
+        append_log(
+            tasks_dir,
+            &task.id,
+            &LogEntry {
+                timestamp: now,
+                kind: "verify".to_string(),
+                message: if input.note.trim().is_empty() {
+                    format!("verify {verdict}: {path_text}")
+                } else {
+                    format!("verify {verdict}: {path_text} — {}", input.note.trim())
+                },
+                thread_id: None,
+                details: Some(serde_json::json!({
+                    "path": artifact.path,
+                    "sizeBytes": artifact.size_bytes,
+                    "sha256": artifact.sha256,
+                    "verdict": artifact.verdict,
+                    "acceptanceId": input.acceptance_id,
+                })),
             },
-            thread_id: None,
-            details: Some(serde_json::json!({
-                "path": artifact.path,
-                "sizeBytes": artifact.size_bytes,
-                "sha256": artifact.sha256,
-                "verdict": artifact.verdict,
-                "acceptanceId": input.acceptance_id,
-            })),
-        },
-    )?;
-    Ok((task, artifact))
+        )?;
+        Ok((task, artifact))
+    })
 }
 
 pub fn archive_task(tasks_dir: &Path, id: &str) -> Result<TaskRecord, String> {
-    let mut task = load_task(tasks_dir, id)?;
-    let now = now_iso8601();
-    task.status = "archived".to_string();
-    task.archived_at = Some(now.clone());
-    if task.closed_at.is_none() {
-        task.closed_at = Some(now.clone());
+    if !task_json_path(tasks_dir, id)?.exists() {
+        return Err(format!("task '{}' not found", id.trim()));
     }
-    task.updated_at = now.clone();
-    task.last_activity_at = now.clone();
-    save_task(tasks_dir, &task)?;
-    refresh_rendered_brief(tasks_dir, &task)?;
-    append_log(
-        tasks_dir,
-        &task.id,
-        &LogEntry {
-            timestamp: now,
-            kind: "archived".to_string(),
-            message: "task archived".to_string(),
-            thread_id: None,
-            details: None,
-        },
-    )?;
-    Ok(task)
+    with_task_lock(tasks_dir, id, || {
+        let mut task = load_task(tasks_dir, id)?;
+        let now = now_iso8601();
+        task.status = "archived".to_string();
+        task.archived_at = Some(now.clone());
+        if task.closed_at.is_none() {
+            task.closed_at = Some(now.clone());
+        }
+        task.updated_at = now.clone();
+        task.last_activity_at = now.clone();
+        save_task(tasks_dir, &task)?;
+        refresh_rendered_brief(tasks_dir, &task)?;
+        append_log(
+            tasks_dir,
+            &task.id,
+            &LogEntry {
+                timestamp: now,
+                kind: "archived".to_string(),
+                message: "task archived".to_string(),
+                thread_id: None,
+                details: None,
+            },
+        )?;
+        Ok(task)
+    })
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -1001,6 +955,7 @@ pub fn migrate_legacy(
     if !legacy_path.exists() {
         return Ok(report);
     }
+    let _guard = crate::util::acquire_file_lock(&store_lock_path(tasks_dir))?;
     let manual = load_manual_store(legacy_path)?;
     let mut pending: Vec<(crate::todo::Task, String)> = Vec::new();
     for legacy in manual.tasks {
@@ -1698,14 +1653,45 @@ fn load_t3_top_level_threads(db_path: &Path, now: i64) -> Result<T3DbScan, Strin
 
     if has_v2_threads && (v2_count > 0 || !has_v1_threads) {
         let mut subagent_child_ids: HashSet<String> = HashSet::new();
+        let mut active_subagents_by_parent: HashMap<String, usize> = HashMap::new();
         if table_exists(&conn, "orchestration_v2_projection_subagents") {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT child_thread_id FROM orchestration_v2_projection_subagents WHERE child_thread_id IS NOT NULL",
-            ) {
-                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                    for cid in rows.flatten() {
-                        if !cid.trim().is_empty() {
-                            subagent_child_ids.insert(cid);
+            let query_with_completed = "SELECT thread_id, child_thread_id, status, completed_at FROM orchestration_v2_projection_subagents";
+            let query_without_completed = "SELECT thread_id, child_thread_id, status, NULL FROM orchestration_v2_projection_subagents";
+            let stmt_res = conn
+                .prepare(query_with_completed)
+                .or_else(|_| conn.prepare(query_without_completed));
+            if let Ok(mut stmt) = stmt_res {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                }) {
+                    for (parent_tid, cid_opt, status, completed_at) in rows.flatten() {
+                        if let Some(cid) = cid_opt {
+                            if !cid.trim().is_empty() {
+                                subagent_child_ids.insert(cid);
+                            }
+                        }
+                        let st = status.trim().to_ascii_lowercase();
+                        let is_done = completed_at
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                            || matches!(
+                                st.as_str(),
+                                "completed"
+                                    | "failed"
+                                    | "cancelled"
+                                    | "canceled"
+                                    | "interrupted"
+                                    | "rolled_back"
+                                    | "idle"
+                            );
+                        if !is_done && !parent_tid.trim().is_empty() {
+                            *active_subagents_by_parent.entry(parent_tid).or_insert(0) += 1;
                         }
                     }
                 }
@@ -1881,9 +1867,18 @@ fn load_t3_top_level_threads(db_path: &Path, now: i64) -> Result<T3DbScan, Strin
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or_default();
-            let mapped_status =
+            let has_active_subagents = active_subagents_by_parent
+                .get(&tid)
+                .copied()
+                .unwrap_or(0)
+                > 0
+                || crate::util::json_count(payload.get("pendingBackgroundTasks")) > 0;
+            let mapped_status = if !settled && archived_at.is_none() && !waiting && has_active_subagents {
+                "active".to_string()
+            } else {
                 map_t3_thread_status(&raw_status, settled, archived_at.is_some(), waiting)
-                    .to_string();
+                    .to_string()
+            };
 
             let model = payload
                 .get("modelSelection")
@@ -2107,6 +2102,11 @@ pub fn sync_t3_main_threads(
 ) -> Result<SyncReport, String> {
     let now = now_epoch();
     let scan = load_t3_top_level_threads(db_path, now)?;
+    let _store_guard = if dry_run {
+        None
+    } else {
+        Some(crate::util::acquire_file_lock(&store_lock_path(tasks_dir))?)
+    };
     let mut report = SyncReport {
         tasks_dir: tasks_dir.to_string_lossy().into_owned(),
         t3_db: db_path.to_string_lossy().into_owned(),
@@ -3001,6 +3001,10 @@ pub fn run(args: &Args) -> i32 {
                 acceptance_status,
                 no_activity,
             } => {
+                if !task_json_path(&tasks_dir, id)?.exists() {
+                    return Err(format!("task '{}' not found", id.trim()));
+                }
+                let _task_guard = crate::util::acquire_file_lock(&task_json_path(&tasks_dir, id)?)?;
                 let mut task = load_task(&tasks_dir, id)?;
                 let now_s = now_iso8601();
                 if let Some(t) = title.as_deref() {
@@ -3289,42 +3293,50 @@ pub fn record_completion_event(
         return Ok(Vec::new());
     }
     let tasks = load_all(tasks_dir)?;
-    let matching: Vec<TaskRecord> = tasks
+    let matching_ids: Vec<String> = tasks
         .into_iter()
         .filter(|t| t.thread_ids.iter().any(|id| id == thread_id))
+        .map(|t| t.id)
         .collect();
-    if matching.is_empty() {
+    if matching_ids.is_empty() {
         return Ok(Vec::new());
     }
     let now = now_iso8601();
     let mut updated = Vec::new();
-    for mut task in matching {
-        task.updated_at = now.clone();
-        task.last_activity_at = now.clone();
-        save_task(tasks_dir, &task)?;
-        append_log(
-            tasks_dir,
-            &task.id,
-            &LogEntry {
-                timestamp: now.clone(),
-                kind: "event_recorded".to_string(),
-                message: format!(
-                    "completion event recorded: {} (status={}, source={}, state={})",
-                    event.title, event.status, event.source, event.state
-                ),
-                thread_id: Some(thread_id.to_string()),
-                details: Some(serde_json::json!({
-                    "eventId": event.event_id,
-                    "status": event.status,
-                    "source": event.source,
-                    "state": event.state,
-                    "title": event.title,
-                    "link": event.link,
-                    "completedAt": event.completed_at,
-                })),
-            },
-        )?;
-        updated.push(task.id);
+    for id in matching_ids {
+        with_task_lock(tasks_dir, &id, || {
+            let mut task = load_task(tasks_dir, &id)?;
+            if !task.thread_ids.iter().any(|tid| tid == thread_id) {
+                return Ok(());
+            }
+            task.updated_at = now.clone();
+            task.last_activity_at = now.clone();
+            save_task(tasks_dir, &task)?;
+            append_log(
+                tasks_dir,
+                &task.id,
+                &LogEntry {
+                    timestamp: now.clone(),
+                    kind: "event_recorded".to_string(),
+                    message: format!(
+                        "completion event recorded: {} (status={}, source={}, state={})",
+                        event.title, event.status, event.source, event.state
+                    ),
+                    thread_id: Some(thread_id.to_string()),
+                    details: Some(serde_json::json!({
+                        "eventId": event.event_id,
+                        "status": event.status,
+                        "source": event.source,
+                        "state": event.state,
+                        "title": event.title,
+                        "link": event.link,
+                        "completedAt": event.completed_at,
+                    })),
+                },
+            )?;
+            updated.push(task.id);
+            Ok(())
+        })?;
     }
     Ok(updated)
 }
@@ -3343,66 +3355,74 @@ pub fn record_inbox_event(
         return Ok(Vec::new());
     }
     let tasks = load_all(tasks_dir)?;
-    let matching: Vec<TaskRecord> = tasks
+    let matching_ids: Vec<String> = tasks
         .into_iter()
         .filter(|t| t.thread_ids.iter().any(|id| id == thread_id))
+        .map(|t| t.id)
         .collect();
-    if matching.is_empty() {
+    if matching_ids.is_empty() {
         return Ok(Vec::new());
     }
     let now = now_iso8601();
     let mut updated = Vec::new();
-    for mut task in matching {
-        let path = if let Some(p) = artifact_override.filter(|s| !s.trim().is_empty()) {
-            p.trim().to_string()
-        } else if !event.link.trim().is_empty() {
-            event.link.trim().to_string()
-        } else {
-            format!("inbox:{}", event.event_id)
-        };
-        let verdict = if kind == "inbox_verified" { "pass" } else { "fail" };
-        let note = match reason {
-            Some(r) if !r.trim().is_empty() => format!("{kind}: {}", r.trim()),
-            _ => format!("{kind}: {}", event.title),
-        };
-        let resolved = expand_tilde(&path);
-        let (size_bytes, sha256) = if resolved.is_file() {
-            file_sha256_and_size(&resolved)?
-        } else {
-            (0, String::new())
-        };
-        let artifact = Artifact {
-            path,
-            size_bytes,
-            sha256,
-            verified_at: now.clone(),
-            verdict: verdict.to_string(),
-            note: note.clone(),
-        };
-        let mut artifacts = load_artifacts(tasks_dir, &task.id)?;
-        artifacts.push(artifact.clone());
-        save_artifacts(tasks_dir, &task.id, &artifacts)?;
-        task.updated_at = now.clone();
-        task.last_activity_at = now.clone();
-        save_task(tasks_dir, &task)?;
-        append_log(
-            tasks_dir,
-            &task.id,
-            &LogEntry {
-                timestamp: now.clone(),
-                kind: kind.to_string(),
-                message: note,
-                thread_id: Some(thread_id.to_string()),
-                details: Some(serde_json::json!({
-                    "eventId": event.event_id,
-                    "state": event.state,
-                    "title": event.title,
-                    "reason": reason,
-                    "artifact": artifact,
-                })),
-            },
-        )?;
-        updated.push(task.id);
+    for id in matching_ids {
+        with_task_lock(tasks_dir, &id, || {
+            let mut task = load_task(tasks_dir, &id)?;
+            if !task.thread_ids.iter().any(|tid| tid == thread_id) {
+                return Ok(());
+            }
+            let path = if let Some(p) = artifact_override.filter(|s| !s.trim().is_empty()) {
+                p.trim().to_string()
+            } else if !event.link.trim().is_empty() {
+                event.link.trim().to_string()
+            } else {
+                format!("inbox:{}", event.event_id)
+            };
+            let verdict = if kind == "inbox_verified" { "pass" } else { "fail" };
+            let note = match reason {
+                Some(r) if !r.trim().is_empty() => format!("{kind}: {}", r.trim()),
+                _ => format!("{kind}: {}", event.title),
+            };
+            let resolved = expand_tilde(&path);
+            let (size_bytes, sha256) = if resolved.is_file() {
+                file_sha256_and_size(&resolved)?
+            } else {
+                (0, String::new())
+            };
+            let artifact = Artifact {
+                path,
+                size_bytes,
+                sha256,
+                verified_at: now.clone(),
+                verdict: verdict.to_string(),
+                note: note.clone(),
+            };
+            let mut artifacts = load_artifacts(tasks_dir, &task.id)?;
+            artifacts.push(artifact.clone());
+            save_artifacts(tasks_dir, &task.id, &artifacts)?;
+            task.updated_at = now.clone();
+            task.last_activity_at = now.clone();
+            save_task(tasks_dir, &task)?;
+            append_log(
+                tasks_dir,
+                &task.id,
+                &LogEntry {
+                    timestamp: now.clone(),
+                    kind: kind.to_string(),
+                    message: note,
+                    thread_id: Some(thread_id.to_string()),
+                    details: Some(serde_json::json!({
+                        "eventId": event.event_id,
+                        "state": event.state,
+                        "title": event.title,
+                        "reason": reason,
+                        "artifact": artifact,
+                    })),
+                },
+            )?;
+            updated.push(task.id);
+            Ok(())
+        })?;
     }
     Ok(updated)
 }

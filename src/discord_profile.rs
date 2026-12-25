@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::util::{create_parent_dir, expand_tilde, hermes_home, nonempty_env, now_iso8601};
+use crate::util::{atomic_write_locked, expand_tilde, hermes_home, nonempty_env, now_iso8601};
 
 const MAX_DESCRIPTION_CHARS: usize = 400;
 const DEFAULT_DISCORD_API_BASE: &str = "https://discord.com/api/v10";
@@ -1084,28 +1084,10 @@ fn read_state(path: &Path) -> Option<ProfileState> {
 }
 
 fn write_state(path: &Path, state: &ProfileState) -> Result<(), String> {
-    create_parent_dir(path).map_err(|e| format!("failed to create state dir: {e}"))?;
-    let json = serde_json::to_string_pretty(state)
+    let mut json = serde_json::to_string_pretty(state)
         .map_err(|e| format!("failed to serialize state: {e}"))?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("discord_profile_state.json");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
-    if let Err(err) = fs::write(&tmp_path, format!("{json}\n")) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to write temp state: {err}"));
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to rename temp state: {err}"));
-    }
-    Ok(())
+    json.push('\n');
+    atomic_write_locked(path, json.as_bytes())
 }
 
 fn sha256_hex(text: &str) -> String {
