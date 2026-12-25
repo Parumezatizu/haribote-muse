@@ -1,6 +1,7 @@
 name: t3-thread-watch
-version: "0.1.0"
-description: "Automatically ensure a 1-minute Hermes cron watcher whenever Hermes launches or sends to a T3 Code thread."
+version: "0.2.0"
+description: "Ensure T3 thread watch cron jobs and wake Muse's Discord DM from the persistent completion inbox."
 author: "Haribote Muse"
 provides_hooks:
   - post_tool_call
+  - pre_gateway_dispatch

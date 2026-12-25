@@ -5,6 +5,7 @@ use std::time::Duration;
 use clap::Args as ClapArgs;
 use serde_json::{json, Value};
 
+use crate::events::{self, CompletionEvent};
 use crate::util::{
     expand_tilde, hermes_home, json_truthy, nonempty_env, run_command_timeout, which,
 };
@@ -60,6 +61,12 @@ pub struct Args {
     /// Disable LLM summarization and use truncated raw message fallback (overrides THREAD_WATCH_SUMMARIZE=0|false)
     #[arg(long)]
     pub no_summarize: bool,
+    /// Opt in to LLM summarization stored in the event (off by default; thread-watch is detection-only)
+    #[arg(long)]
+    pub summarize: bool,
+    /// Path to the persistent completion events JSONL (overrides MUSE_OPS_EVENTS_FILE)
+    #[arg(long)]
+    pub events_file: Option<String>,
 }
 
 pub fn resolve_bin(cli_override: Option<&str>, env_name: &str, cmd_name: &str) -> String {
@@ -173,13 +180,15 @@ fn should_summarize(args: &Args) -> bool {
     if args.no_summarize {
         return false;
     }
+    if args.summarize {
+        return true;
+    }
     if let Some(raw) = nonempty_env("THREAD_WATCH_SUMMARIZE") {
         let lower = raw.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "0" | "false" | "no" | "off") {
-            return false;
-        }
+        return matches!(lower.as_str(), "1" | "true" | "yes" | "on");
     }
-    true
+    // Detection-only by default: no LLM call unless explicitly opted in.
+    false
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -307,6 +316,7 @@ fn extract_terminal_info<'a>(
     })
 }
 
+#[allow(dead_code)]
 fn format_report(info: &TerminalThreadInfo<'_>, body: &str) -> String {
     let icon = if info.status == "completed" { "✅" } else { "⚠️" };
     let mut report = format!(
@@ -330,8 +340,14 @@ fn build_report(data: &Value, thread_id: &str) -> Option<String> {
     Some(format_report(&info, &body))
 }
 
-fn build_report_with_summary(data: &Value, thread_id: &str, args: &Args) -> Option<String> {
+struct ReportParts {
+    body: String,
+    watcher_summary: bool,
+}
+
+fn build_report_parts(data: &Value, thread_id: &str, args: &Args) -> Option<ReportParts> {
     let info = extract_terminal_info(data, thread_id)?;
+    let mut watcher_summary = false;
     let body = match info.last_message {
         None => "(最終メッセージなし)".to_string(),
         Some(raw) => {
@@ -354,10 +370,14 @@ fn build_report_with_summary(data: &Value, thread_id: &str, args: &Args) -> Opti
             } else {
                 None
             };
+            watcher_summary = summarized.is_some();
             summarized.unwrap_or_else(|| truncate_chars(raw, FALLBACK_BODY_CHARS))
         }
     };
-    Some(format_report(&info, &body))
+    Some(ReportParts {
+        body,
+        watcher_summary,
+    })
 }
 
 /// Entry point for `muse-ops thread-watch`. Always exits 0 on transient errors.
@@ -404,7 +424,7 @@ pub fn run(args: &Args) -> i32 {
         Ok(data) => data,
         Err(_) => return 0,
     };
-    let Some(report) = build_report_with_summary(&data, &thread_id, args) else {
+    let Some(parts) = build_report_parts(&data, &thread_id, args) else {
         return 0;
     };
 
@@ -416,12 +436,52 @@ pub fn run(args: &Args) -> i32 {
         .and_then(|t| t.get("status"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    // Mark before printing so a retry cannot duplicate the notification.
-    if fs::write(&marker, format!("{status}\n")).is_err() {
+
+    // Detection-only: record into the persistent inbox and never print a Discord
+    // report on stdout. The gateway plugin wakes Muse from the inbox instead.
+    let thread = data.get("thread");
+    let title = thread
+        .and_then(|t| t.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or(&thread_id);
+    let link = thread
+        .and_then(|t| t.get("link"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let model = thread
+        .and_then(|t| t.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let project_id = thread
+        .and_then(|t| t.get("projectId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let event = CompletionEvent::new_record(
+        &thread_id,
+        title,
+        status,
+        link,
+        model,
+        "",
+        project_id,
+        parts.watcher_summary,
+        Some(parts.body.clone()),
+        None,
+        None,
+        "watcher",
+    );
+    let events_path = events::resolve_events_path(args.events_file.as_deref());
+    if let Err(err) = events::upsert_event(&events_path, event) {
+        // Leave no marker so the next cron tick retries recording the event.
+        eprintln!("warning: failed to record completion event: {err}");
         return 0;
     }
 
-    print!("{report}");
+    // Mark after the event is durable so a retry cannot duplicate the notification
+    // without leaving the event in the inbox.
+    if fs::write(&marker, format!("{status}\n")).is_err() {
+        return 0;
+    }
 
     if !job_id.is_empty() {
         let hermes_bin = resolve_hermes_bin(args.hermes_bin.as_deref());

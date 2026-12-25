@@ -1,6 +1,8 @@
 mod discord_profile;
+mod events;
 mod service_watch;
 mod tailnet_forward;
+mod todo;
 mod thread_watch;
 mod thread_watch_ensure;
 mod util;
@@ -36,6 +38,15 @@ enum Commands {
     /// Update the Discord bot application description from the latest Hermes session
     #[command(name = "discord-profile")]
     DiscordProfile(discord_profile::Args),
+    /// TODO/project dashboard across manual tasks, T3 Code threads and completion inbox
+    #[command(name = "todo")]
+    Todo(todo::Args),
+    /// Record completion events for the persistent inbox
+    #[command(name = "event")]
+    Event(events::EventArgs),
+    /// Inspect/verify/dismiss completion inbox events
+    #[command(name = "inbox")]
+    Inbox(events::InboxArgs),
 }
 
 #[tokio::main]
@@ -47,6 +58,9 @@ async fn main() -> ExitCode {
         Commands::ServiceWatch(args) => service_watch::run(&args),
         Commands::TailnetForward(args) => tailnet_forward::run(&args).await,
         Commands::DiscordProfile(args) => discord_profile::run(&args),
+        Commands::Todo(args) => todo::run(&args),
+        Commands::Event(args) => events::run_event(&args),
+        Commands::Inbox(args) => events::run_inbox(&args),
     };
     ExitCode::from(code as u8)
 }

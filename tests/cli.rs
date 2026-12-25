@@ -41,6 +41,7 @@ fn help_works_for_root_and_subcommands() {
         vec!["service-watch", "--help"],
         vec!["tailnet-forward", "--help"],
         vec!["discord-profile", "--help"],
+        vec!["todo", "--help"],
     ] {
         let out = Command::new(bin()).args(&args).output().unwrap();
         assert!(out.status.success(), "args={args:?}");
@@ -98,23 +99,36 @@ fn thread_watch_notifies_once_and_pauses_job() {
             .env_remove("OPENCODE_GO_API_KEY")
             .env("FAKE_T3_JSON", &t3_json)
             .env("FAKE_HERMES_LOG", &hermes_log)
+            .env("MUSE_OPS_EVENTS_FILE", dir.join("events.jsonl"))
             .output()
             .unwrap()
     };
 
     let first = run();
     assert!(first.status.success());
-    let stdout = String::from_utf8_lossy(&first.stdout);
-    assert!(stdout.contains("✅ T3 Code「Rust port」が終了しました（status: completed）"));
-    assert!(stdout.contains("https://example.test/thread/abc"));
-    assert!(stdout.contains("all done"));
-    assert!(!stdout.contains("first\n"));
+    // Detection-only: no direct Discord/stdout report; event is persisted instead.
+    assert!(first.stdout.is_empty());
     assert!(state_dir.join("t3_watch_done_thread-123.marker").exists());
     assert_eq!(fs::read_to_string(&hermes_log).unwrap().trim(), "cron pause job-999");
+    let events_path = dir.join("events.jsonl");
+    let event_text = fs::read_to_string(&events_path).unwrap();
+    assert_eq!(event_text.lines().count(), 1);
+    let event: serde_json::Value = serde_json::from_str(event_text.lines().next().unwrap()).unwrap();
+    assert_eq!(event["threadId"], "thread-123");
+    assert_eq!(event["title"], "Rust port");
+    assert_eq!(event["status"], "completed");
+    assert_eq!(event["link"], "https://example.test/thread/abc");
+    assert_eq!(event["source"], "watcher");
+    assert_eq!(event["watcherSummary"], false);
+    assert_eq!(event["state"], "unprocessed");
+    assert_eq!(event["injected"], false);
+    assert!(event["eventId"].as_str().unwrap().starts_with("evt_"));
+    assert_eq!(event["summary"], "all done");
 
     let second = run();
     assert!(second.status.success());
     assert!(second.stdout.is_empty());
+    assert_eq!(fs::read_to_string(&events_path).unwrap().lines().count(), 1);
     assert_eq!(fs::read_to_string(&hermes_log).unwrap().trim(), "cron pause job-999");
 }
 
@@ -150,6 +164,7 @@ fn thread_watch_is_silent_while_waiting_or_running() {
             .env("HERMES_ENV_PATH", dir.join("nonexistent.env"))
             .env_remove("OPENCODE_GO_API_KEY")
             .env("FAKE_T3_JSON", &t3_json)
+            .env("MUSE_OPS_EVENTS_FILE", dir.join("events.jsonl"))
             .output()
             .unwrap();
         assert!(out.status.success(), "case={name}");
@@ -197,6 +212,7 @@ fn thread_watch_resolves_t3_from_path_and_accepts_cli_overrides() {
             hermes_home.to_str().unwrap(),
         ])
         .env("PATH", &path)
+        .env("MUSE_OPS_EVENTS_FILE", dir.join("events.jsonl"))
         .env("HOME", &dir)
         .env_remove("T3_BIN")
         .env_remove("THREAD_ID")
@@ -207,11 +223,14 @@ fn thread_watch_resolves_t3_from_path_and_accepts_cli_overrides() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("✅ T3 Code「Path test」が終了しました"));
+    assert!(out.stdout.is_empty());
     assert!(hermes_home
         .join("cache/t3_watch_done_cli-thread-1.marker")
         .exists());
+    let events = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let event: serde_json::Value = serde_json::from_str(events.lines().next().unwrap()).unwrap();
+    assert_eq!(event["threadId"], "cli-thread-1");
+    assert_eq!(event["title"], "Path test");
 }
 
 fn spawn_health_server(requests: usize) -> (u16, thread::JoinHandle<()>) {
@@ -516,6 +535,7 @@ fn thread_watch_summarizes_with_deepseek_and_keeps_header_marker_and_pause() {
     let out = Command::new(bin())
         .args([
             "thread-watch",
+            "--summarize",
             "--summarize-url",
             &format!("http://127.0.0.1:{port}/chat/completions"),
             "--summary-model",
@@ -529,17 +549,23 @@ fn thread_watch_summarizes_with_deepseek_and_keeps_header_marker_and_pause() {
         .env("OPENCODE_GO_API_KEY", "secret-summary-key-123")
         .env("FAKE_T3_JSON", &t3_json)
         .env("FAKE_HERMES_LOG", &hermes_log)
+        .env("MUSE_OPS_EVENTS_FILE", dir.join("events.jsonl"))
         .output()
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stdout.contains("✅ T3 Code「Summary Task」が終了しました（status: completed）"));
-    assert!(stdout.contains("https://example.test/thread/sum1"));
-    assert!(stdout.contains("- 実施: 要約機能を実装"));
-    assert!(!stdout.contains("Verbose raw log output"));
-    assert!(!stdout.contains("secret-summary-key-123"));
+    assert!(stdout.is_empty());
     assert!(!stderr.contains("secret-summary-key-123"));
+    let events = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let event: serde_json::Value = serde_json::from_str(events.lines().next().unwrap()).unwrap();
+    assert_eq!(event["threadId"], "thread-sum-1");
+    assert_eq!(event["title"], "Summary Task");
+    assert_eq!(event["watcherSummary"], true);
+    assert_eq!(event["source"], "watcher");
+    assert!(event["summary"].as_str().unwrap().contains("- 実施: 要約機能を実装"));
+    assert!(!event["summary"].as_str().unwrap().contains("Verbose raw log output"));
+    assert!(!stdout.contains("secret-summary-key-123"));
     assert!(state_dir.join("t3_watch_done_thread-sum-1.marker").exists());
     assert_eq!(fs::read_to_string(&hermes_log).unwrap().trim(), "cron pause job-sum-1");
 
@@ -574,6 +600,7 @@ fn thread_watch_falls_back_to_1200_chars_on_api_error_timeout_and_missing_key() 
     let out1 = Command::new(bin())
         .args([
             "thread-watch",
+            "--summarize",
             "--summarize-url",
             &format!("http://127.0.0.1:{err_port}/chat/completions"),
         ])
@@ -582,17 +609,21 @@ fn thread_watch_falls_back_to_1200_chars_on_api_error_timeout_and_missing_key() 
         .env("STATE_DIR", &state1)
         .env("OPENCODE_GO_API_KEY", "super-secret-err-key")
         .env("FAKE_T3_JSON", &t3_json)
+        .env("MUSE_OPS_EVENTS_FILE", dir.join("events.jsonl"))
         .output()
         .unwrap();
     assert!(out1.status.success());
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
-    assert!(stdout1.contains("Fallback Task"));
-    assert!(stdout1.contains("…（続きはスレッド参照）"));
-    let body1 = stdout1.split("\n\n").nth(1).unwrap();
-    assert_eq!(body1.lines().next().unwrap().chars().count(), 1200);
-    assert!(!stdout1.contains("super-secret-err-key"));
+    assert!(stdout1.is_empty());
     assert!(!stderr1.contains("super-secret-err-key"));
+    let events1 = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let event1: serde_json::Value = serde_json::from_str(events1.lines().next().unwrap()).unwrap();
+    assert_eq!(event1["threadId"], "tid-err");
+    assert_eq!(event1["watcherSummary"], false);
+    let summary1 = event1["summary"].as_str().unwrap();
+    assert!(summary1.contains("…（続きはスレッド参照）"));
+    assert_eq!(summary1.lines().next().unwrap().chars().count(), 1200);
     h1.join().unwrap();
 
     // 2) Timeout fallback
@@ -601,6 +632,7 @@ fn thread_watch_falls_back_to_1200_chars_on_api_error_timeout_and_missing_key() 
     let out2 = Command::new(bin())
         .args([
             "thread-watch",
+            "--summarize",
             "--summarize-url",
             &format!("http://127.0.0.1:{slow_port}/chat/completions"),
             "--summary-timeout-secs",
@@ -611,30 +643,38 @@ fn thread_watch_falls_back_to_1200_chars_on_api_error_timeout_and_missing_key() 
         .env("STATE_DIR", &state2)
         .env("OPENCODE_GO_API_KEY", "super-secret-timeout-key")
         .env("FAKE_T3_JSON", &t3_json)
+        .env("MUSE_OPS_EVENTS_FILE", dir.join("events.jsonl"))
         .output()
         .unwrap();
     assert!(out2.status.success());
-    let stdout2 = String::from_utf8_lossy(&out2.stdout);
-    assert!(stdout2.contains("…（続きはスレッド参照）"));
-    assert!(!stdout2.contains("super-secret-timeout-key"));
+    assert!(out2.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&out2.stderr).contains("super-secret-timeout-key"));
+    let events2 = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let event2: serde_json::Value = serde_json::from_str(events2.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(event2["threadId"], "tid-timeout");
+    assert!(event2["summary"].as_str().unwrap().contains("…（続きはスレッド参照）"));
     let _ = h2.join();
 
     // 3) Missing key fallback
     let state3 = dir.join("state-nokey");
     let out3 = Command::new(bin())
-        .arg("thread-watch")
+        .args(["thread-watch", "--summarize"])
         .env("THREAD_ID", "tid-nokey")
         .env("T3_BIN", &t3)
         .env("STATE_DIR", &state3)
         .env("HERMES_ENV_PATH", dir.join("missing.env"))
         .env_remove("OPENCODE_GO_API_KEY")
         .env("FAKE_T3_JSON", &t3_json)
+        .env("MUSE_OPS_EVENTS_FILE", dir.join("events.jsonl"))
         .output()
         .unwrap();
     assert!(out3.status.success());
-    let stdout3 = String::from_utf8_lossy(&out3.stdout);
-    assert!(stdout3.contains("…（続きはスレッド参照）"));
+    assert!(out3.stdout.is_empty());
+    let events3 = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let event3: serde_json::Value = serde_json::from_str(events3.lines().nth(2).unwrap()).unwrap();
+    assert_eq!(event3["threadId"], "tid-nokey");
+    assert_eq!(event3["watcherSummary"], false);
+    assert!(event3["summary"].as_str().unwrap().contains("…（続きはスレッド参照）"));
 }
 
 #[test]
