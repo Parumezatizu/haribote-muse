@@ -7,22 +7,26 @@
 //! - `log.jsonl`      append-only judgment / event / verification / blocker history
 //! - `artifacts.json` evidence list (path, sizeBytes, sha256, verifiedAt, verdict, note)
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args as ClapArgs, Subcommand};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::todo::{load_manual_store, parse_rfc3339_epoch};
-use crate::util::{expand_tilde, nonempty_env, now_iso8601};
+use crate::util::{expand_tilde, json_truthy, nonempty_env, now_iso8601};
 
 pub const TASK_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_STALE_AFTER_DAYS: u64 = 14;
 pub const ARCHIVE_CANDIDATE_DAYS: i64 = 30;
+pub const UNAVAILABLE_BRIEF_PLACEHOLDER: &str =
+    "(取得不能: T3 state DB から初回ユーザーメッセージを取得できませんでした)";
 
 fn default_schema_version() -> u32 {
     TASK_SCHEMA_VERSION
@@ -59,8 +63,15 @@ pub struct TaskRecord {
     pub title: String,
     #[serde(default)]
     pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_id: String,
     #[serde(default = "default_task_status")]
     pub status: String,
+    /// "manual" (default) | "t3"
+    #[serde(default = "default_task_source")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
     pub created_at: String,
     pub updated_at: String,
     pub last_activity_at: String,
@@ -83,10 +94,20 @@ pub struct TaskRecord {
     pub owner: String,
     #[serde(default)]
     pub note: String,
+    /// Last T3 updatedAt observed by `task sync` (used for idempotent delta detection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_synced_updated_at: Option<String>,
+    /// Last mapped status observed from T3 by `task sync`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_synced_status: Option<String>,
 }
 
 fn default_task_status() -> String {
     "backlog".to_string()
+}
+
+pub fn default_task_source() -> String {
+    "manual".to_string()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -184,6 +205,46 @@ pub fn resolve_tasks_dir(cli: Option<&str>) -> PathBuf {
         return expand_tilde(&v);
     }
     default_tasks_dir()
+}
+
+pub fn default_t3_db_path() -> PathBuf {
+    home_dir().join(".t3/userdata/statev2.sqlite")
+}
+
+pub fn resolve_t3_db_path(cli: Option<&str>) -> PathBuf {
+    if let Some(v) = cli.filter(|s| !s.trim().is_empty()) {
+        return expand_tilde(v.trim());
+    }
+    if let Some(v) = nonempty_env("T3_DB_PATH") {
+        return expand_tilde(&v);
+    }
+    default_t3_db_path()
+}
+
+/// Auto-sync from T3 state DB when `--no-sync` is false and either `--t3-db` /
+/// `T3_DB_PATH` is explicitly configured or `--tasks-dir` / `MUSE_OPS_TASKS_DIR`
+/// is not isolated (preventing global `~/.t3/userdata/statev2.sqlite` from
+/// leaking into an isolated custom `--tasks-dir`).
+pub fn should_auto_sync_t3(
+    t3_db_cli: Option<&str>,
+    tasks_dir_cli: Option<&str>,
+    no_sync: bool,
+) -> bool {
+    if no_sync {
+        return false;
+    }
+    let explicit_db = t3_db_cli
+        .filter(|s| !s.trim().is_empty())
+        .is_some()
+        || nonempty_env("T3_DB_PATH").is_some();
+    if explicit_db {
+        return true;
+    }
+    let explicit_tasks = tasks_dir_cli
+        .filter(|s| !s.trim().is_empty())
+        .is_some()
+        || nonempty_env("MUSE_OPS_TASKS_DIR").is_some();
+    !explicit_tasks
 }
 
 pub fn compute(task: &TaskRecord, now: i64, stale_days_override: Option<u64>) -> Computed {
@@ -474,22 +535,39 @@ pub fn load_log(tasks_dir: &Path, id: &str) -> Result<Vec<LogEntry>, String> {
 }
 
 pub fn render_brief(task: &TaskRecord, original_brief: &str) -> String {
+    let empty_section_marker = if task.source == "t3" {
+        "(未抽出)\n"
+    } else {
+        "(なし)\n"
+    };
     let mut out = String::new();
     out.push_str(&format!("# {}\n\n", task.title));
     out.push_str(&format!("- id: `{}`\n", task.id));
+    out.push_str(&format!("- source: `{}`\n", task.source));
     out.push_str(&format!("- project: `{}`\n", task.project));
     out.push_str(&format!("- status: `{}`\n", task.status));
+    if !task.model.trim().is_empty() {
+        out.push_str(&format!("- model: `{}`\n", task.model));
+    }
+    if !task.thread_ids.is_empty() {
+        out.push_str(&format!("- threadIds: `{}`\n", task.thread_ids.join("`, `")));
+    }
     out.push_str(&format!("- createdAt: {}\n", task.created_at));
     out.push_str("\n## 依頼・背景\n\n");
     if original_brief.trim().is_empty() {
-        out.push_str("(未記入)\n");
+        if task.source == "t3" {
+            out.push_str(UNAVAILABLE_BRIEF_PLACEHOLDER);
+            out.push('\n');
+        } else {
+            out.push_str("(未記入)\n");
+        }
     } else {
         out.push_str(original_brief.trim());
         out.push('\n');
     }
     out.push_str("\n## 制約・禁止事項\n\n");
     if task.constraints.is_empty() {
-        out.push_str("(なし)\n");
+        out.push_str(empty_section_marker);
     } else {
         for c in &task.constraints {
             out.push_str(&format!("- {c}\n"));
@@ -497,7 +575,7 @@ pub fn render_brief(task: &TaskRecord, original_brief: &str) -> String {
     }
     out.push_str("\n## 受入条件\n\n");
     if task.acceptance.is_empty() {
-        out.push_str("(なし)\n");
+        out.push_str(empty_section_marker);
     } else {
         for a in &task.acceptance {
             let ev = if a.evidence.trim().is_empty() {
@@ -521,7 +599,7 @@ fn extract_brief_body(existing_markdown: &str) -> Option<String> {
     let marker = "## 依頼・背景\n";
     let start = existing_markdown.find(marker)? + marker.len();
     let rest = &existing_markdown[start..];
-    let end = rest.find("\n## 制約・禁止事項\n").unwrap_or(rest.len());
+    let end = rest.rfind("\n## 制約・禁止事項\n").unwrap_or(rest.len());
     let body = rest[..end].trim();
     if body == "(未記入)" {
         Some(String::new())
@@ -643,7 +721,10 @@ pub fn create_task(
         } else {
             input.project.trim().to_string()
         },
+        project_id: String::new(),
         status: status.clone(),
+        source: default_task_source(),
+        model: String::new(),
         created_at: ts.clone(),
         updated_at: ts.clone(),
         last_activity_at: ts.clone(),
@@ -674,6 +755,8 @@ pub fn create_task(
             .collect(),
         owner: input.owner.trim().to_string(),
         note: input.note.trim().to_string(),
+        t3_synced_updated_at: None,
+        t3_synced_status: None,
     };
     write_new_task_files(tasks_dir, &task, &input.brief)?;
     Ok(task)
@@ -977,7 +1060,10 @@ pub fn migrate_legacy(
                 legacy.title.trim().to_string()
             },
             project,
+            project_id: String::new(),
             status: status.clone(),
+            source: default_task_source(),
+            model: String::new(),
             created_at: ts.clone(),
             updated_at: ts.clone(),
             last_activity_at: ts.clone(),
@@ -990,6 +1076,8 @@ pub fn migrate_legacy(
             links,
             owner: legacy.owner.clone(),
             note: legacy.note.clone(),
+            t3_synced_updated_at: None,
+            t3_synced_status: None,
         };
         // Persist with original timestamp, then append migration log.
         let dir = task_dir(tasks_dir, &id)?;
@@ -1019,6 +1107,1344 @@ pub fn migrate_legacy(
         report.migrated.push(id);
     }
     Ok(report)
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReport {
+    pub tasks_dir: String,
+    pub t3_db: String,
+    pub dry_run: bool,
+    pub scanned_top_level: usize,
+    pub skipped_subagents: usize,
+    pub skipped_deleted: usize,
+    pub created: Vec<String>,
+    pub updated: Vec<String>,
+    pub unchanged: Vec<String>,
+    pub linked_manual: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct T3MainThread {
+    thread_id: String,
+    project_id: String,
+    project: String,
+    title: String,
+    model: String,
+    link: Option<String>,
+    raw_status: String,
+    mapped_status: String,
+    created_at: String,
+    updated_at: String,
+    settled_at: Option<String>,
+    archived_at: Option<String>,
+    latest_run_completed_at: Option<String>,
+    first_user_message: Option<String>,
+}
+
+struct T3DbScan {
+    threads: Vec<T3MainThread>,
+    skipped_subagents: usize,
+    skipped_deleted: usize,
+}
+
+/// Deterministic, collision-free, valid task ID for a T3 thread ID.
+/// Uses a short sanitized prefix hint + 12-hex SHA-256 of the exact `thread_id`.
+pub fn task_id_for_thread(thread_id: &str) -> String {
+    let raw = thread_id.trim();
+    let digest = Sha256::digest(raw.as_bytes());
+    let hash12 = hex::encode(&digest[..6]);
+    let stripped = raw
+        .strip_prefix("mcp:launch:")
+        .or_else(|| raw.strip_prefix("mcp:"))
+        .unwrap_or(raw);
+    let hint: String = stripped
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hint.is_empty() {
+        format!("t3-{hash12}")
+    } else {
+        format!("t3-{hint}-{hash12}")
+    }
+}
+
+/// Explicit T3 thread state -> muse-ops task status mapping:
+/// - settled / archived -> `archived`
+/// - waiting / approval / user_input / snoozed -> `waiting`
+/// - running / starting / queued / preparing -> `active`
+/// - failed / interrupted / cancelled / rolled_back / error -> `blocked`
+/// - completed -> `done`
+/// - idle / no run yet -> `backlog`
+pub fn map_t3_thread_status(
+    raw_status: &str,
+    settled: bool,
+    archived: bool,
+    waiting: bool,
+) -> &'static str {
+    if archived || settled {
+        return "archived";
+    }
+    let s = raw_status.trim().to_ascii_lowercase();
+    if waiting
+        || matches!(
+            s.as_str(),
+            "waiting"
+                | "waiting_for_input"
+                | "approval"
+                | "pending_approval"
+                | "awaiting_approval"
+                | "paused"
+                | "held"
+        )
+    {
+        return "waiting";
+    }
+    if matches!(
+        s.as_str(),
+        "running" | "starting" | "queued" | "preparing" | "in_progress" | "active"
+    ) {
+        return "active";
+    }
+    if matches!(
+        s.as_str(),
+        "failed"
+            | "error"
+            | "errored"
+            | "interrupted"
+            | "cancelled"
+            | "canceled"
+            | "rolled_back"
+            | "blocked"
+    ) {
+        return "blocked";
+    }
+    if matches!(s.as_str(), "completed" | "succeeded" | "done") {
+        return "done";
+    }
+    "backlog"
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BriefSectionKind {
+    Constraints,
+    Acceptance,
+}
+
+fn parse_markdown_heading(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((hashes, rest.trim()))
+}
+
+fn classify_brief_heading(title: &str) -> Option<BriefSectionKind> {
+    let lower = title.to_ascii_lowercase();
+    if title.contains("受入条件")
+        || title.contains("受け入れ条件")
+        || title.contains("完了条件")
+        || title.contains("合格条件")
+        || title.contains("達成条件")
+        || lower.contains("acceptance criteria")
+        || lower.contains("definition of done")
+        || lower == "acceptance"
+    {
+        return Some(BriefSectionKind::Acceptance);
+    }
+    if title.contains("絶対禁止")
+        || title.contains("禁止事項")
+        || title.contains("制約")
+        || title.contains("禁止")
+        || title.contains("やってはいけない")
+        || lower.contains("constraints")
+        || lower.contains("prohibitions")
+        || lower.contains("guardrails")
+        || lower.contains("non-goals")
+    {
+        return Some(BriefSectionKind::Constraints);
+    }
+    None
+}
+
+fn strip_list_item_prefix(line: &str) -> Option<&str> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 || line.starts_with('\t') {
+        return None;
+    }
+    let trimmed = &line[leading_spaces..];
+    let after_bullet = if let Some(r) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        r
+    } else {
+        let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        let rest = &trimmed[digits..];
+        rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))?
+    };
+    let after_box = after_bullet
+        .trim_start()
+        .strip_prefix("[ ] ")
+        .or_else(|| after_bullet.trim_start().strip_prefix("[x] "))
+        .or_else(|| after_bullet.trim_start().strip_prefix("[X] "))
+        .or_else(|| after_bullet.trim_start().strip_prefix("[-] "))
+        .unwrap_or(after_bullet);
+    let item = after_box.trim();
+    if item.is_empty() {
+        None
+    } else {
+        Some(item)
+    }
+}
+
+/// Conservatively extract explicit constraints and acceptance criteria from
+/// structured Markdown headings in the initial user request. Never fabricates
+/// items when no structured sections exist.
+pub fn extract_structured_brief(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut constraints = Vec::new();
+    let mut acceptance = Vec::new();
+    let mut in_fence = false;
+    let mut active_section: Option<(usize, BriefSectionKind)> = None;
+
+    for line in text.lines() {
+        let trimmed_start = line.trim_start();
+        if trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((level, heading_title)) = parse_markdown_heading(line) {
+            if let Some(kind) = classify_brief_heading(heading_title) {
+                active_section = Some((level, kind));
+            } else if let Some((sec_level, _)) = active_section {
+                if level <= sec_level {
+                    active_section = None;
+                }
+            }
+            continue;
+        }
+        let Some((_, kind)) = active_section else {
+            continue;
+        };
+        if let Some(item) = strip_list_item_prefix(line) {
+            let target = match kind {
+                BriefSectionKind::Constraints => &mut constraints,
+                BriefSectionKind::Acceptance => &mut acceptance,
+            };
+            if !target.iter().any(|existing| existing == item) {
+                target.push(item.to_string());
+            }
+        }
+    }
+    (constraints, acceptance)
+}
+
+fn parse_rfc3339_nanos(input: &str) -> Option<i128> {
+    let secs = parse_rfc3339_epoch(input)? as i128;
+    let s = input.trim();
+    let sep = s.find('T').or_else(|| s.find('t')).or_else(|| s.find(' '))?;
+    let rest = &s[sep + 1..];
+    let time_part = if let Some(stripped) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z'))
+    {
+        stripped
+    } else if let Some(pos) = rest.rfind(|c| c == '+' || c == '-') {
+        &rest[..pos]
+    } else {
+        rest
+    };
+    let nanos: i128 = if let Some((_, frac)) = time_part.split_once('.') {
+        let digits: String = frac
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .take(9)
+            .collect();
+        if digits.is_empty() {
+            0
+        } else {
+            let padded = format!("{digits:0<9}");
+            padded.parse::<i128>().unwrap_or(0)
+        }
+    } else {
+        0
+    };
+    Some(secs * 1_000_000_000 + nanos)
+}
+
+fn max_timestamp(existing: &str, incoming: &str) -> String {
+    if existing.trim().is_empty() {
+        return incoming.to_string();
+    }
+    if incoming.trim().is_empty() {
+        return existing.to_string();
+    }
+    match (parse_rfc3339_nanos(existing), parse_rfc3339_nanos(incoming)) {
+        (Some(e), Some(i)) => {
+            if i >= e {
+                incoming.to_string()
+            } else {
+                existing.to_string()
+            }
+        }
+        (None, Some(_)) => incoming.to_string(),
+        _ => existing.to_string(),
+    }
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        [name],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn is_subagent_thread(
+    thread_id: &str,
+    payload: &Value,
+    subagent_child_ids: &HashSet<String>,
+) -> bool {
+    if thread_id.starts_with("thread:subagent:") || thread_id.starts_with("thread:delegated-task:")
+    {
+        return true;
+    }
+    if subagent_child_ids.contains(thread_id) {
+        return true;
+    }
+    if payload
+        .get("parentThreadId")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(lineage) = payload.get("lineage") {
+        if lineage
+            .get("parentThreadId")
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if lineage
+            .get("relationshipToParent")
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_generic_project_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "project" | "projects" | "no project" | "workspace" | "default"
+        )
+}
+
+fn resolve_thread_project(
+    project_id: &str,
+    worktree_path: Option<&str>,
+    projects: &HashMap<String, (String, String)>,
+    folder_repos: &HashMap<String, String>,
+) -> String {
+    let proj_entry = projects.get(project_id);
+    let proj_title = proj_entry.map(|(t, _)| t.trim()).unwrap_or("");
+    if let Some(wt) = worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_generic_project_title(proj_title) {
+            if let Some(repo_name) = folder_repos.get(wt) {
+                if !repo_name.trim().is_empty() {
+                    return repo_name.trim().to_string();
+                }
+            }
+            if let Some((_, ws_root)) = proj_entry {
+                let root_clean = ws_root.trim().trim_end_matches('/');
+                if !root_clean.is_empty() {
+                    if let Some(rel) = wt.strip_prefix(root_clean).and_then(|r| r.strip_prefix('/'))
+                    {
+                        if let Some(first) = rel.split('/').next().filter(|s| !s.is_empty()) {
+                            return first.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !proj_title.is_empty() {
+        return proj_title.to_string();
+    }
+    if !project_id.trim().is_empty() {
+        return project_id.trim().to_string();
+    }
+    "unknown".to_string()
+}
+
+fn extract_message_text_from_payload(payload_raw: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(payload_raw).ok()?;
+    if let Some(t) = val.get("text").and_then(Value::as_str) {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(c) = val.get("content") {
+        if let Some(s) = c.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(arr) = c.as_array() {
+            let mut parts = Vec::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return Some(parts.join("\n"));
+            }
+        }
+    }
+    None
+}
+
+fn query_first_user_message(
+    conn: &Connection,
+    has_v2_messages: bool,
+    has_v1_messages: bool,
+    thread_id: &str,
+) -> Option<String> {
+    if has_v2_messages {
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM orchestration_v2_projection_messages
+                 WHERE thread_id = ?1 AND role = 'user'
+                 ORDER BY created_at ASC, rowid ASC LIMIT 20",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([thread_id], |r| r.get::<_, String>(0))
+            .ok()?;
+        for payload in rows.flatten() {
+            if let Some(text) = extract_message_text_from_payload(&payload) {
+                return Some(text);
+            }
+        }
+    }
+    if has_v1_messages {
+        let mut stmt = conn
+            .prepare(
+                "SELECT text FROM projection_thread_messages
+                 WHERE thread_id = ?1 AND role = 'user'
+                 ORDER BY created_at ASC, rowid ASC LIMIT 20",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([thread_id], |r| r.get::<_, String>(0))
+            .ok()?;
+        for text in rows.flatten() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+struct RunSnapshot {
+    status: String,
+    completed_at: Option<String>,
+    model: String,
+}
+
+fn load_t3_top_level_threads(db_path: &Path, now: i64) -> Result<T3DbScan, String> {
+    if !db_path.is_file() {
+        return Err(format!("T3 state DB not found: {}", db_path.display()));
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("failed to open T3 state DB {}: {e}", db_path.display()))?;
+
+    let has_v2_threads = table_exists(&conn, "orchestration_v2_projection_threads");
+    let has_v1_threads = table_exists(&conn, "projection_threads");
+    if !has_v2_threads && !has_v1_threads {
+        return Err(format!(
+            "T3 state DB {} has no thread projection table",
+            db_path.display()
+        ));
+    }
+
+    let env_id = db_path
+        .parent()
+        .map(|p| p.join("environment-id"))
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut projects: HashMap<String, (String, String)> = HashMap::new();
+    if table_exists(&conn, "projection_projects") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT project_id, title, workspace_root FROM projection_projects WHERE deleted_at IS NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                ))
+            }) {
+                for row in rows.flatten() {
+                    projects.insert(row.0, (row.1, row.2));
+                }
+            }
+        }
+    }
+
+    let mut folder_repos: HashMap<String, String> = HashMap::new();
+    if table_exists(&conn, "task_folders") {
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT root, project_path, repositories_json FROM task_folders")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                ))
+            }) {
+                for (root, project_path, repos_json) in rows.flatten() {
+                    if let Ok(Value::Array(repos)) = serde_json::from_str::<Value>(&repos_json) {
+                        if repos.len() == 1 {
+                            let repo_name = repos[0]
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    repos[0]
+                                        .get("repositoryPath")
+                                        .and_then(Value::as_str)
+                                        .and_then(|p| Path::new(p).file_name())
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                });
+                            if let Some(name) = repo_name {
+                                folder_repos.insert(root.trim().to_string(), name.clone());
+                                if !project_path.trim().is_empty() {
+                                    folder_repos.insert(project_path.trim().to_string(), name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let has_v2_messages = table_exists(&conn, "orchestration_v2_projection_messages");
+    let has_v1_messages = table_exists(&conn, "projection_thread_messages");
+
+    let v2_count: i64 = if has_v2_threads {
+        conn.query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_threads",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+
+    if has_v2_threads && (v2_count > 0 || !has_v1_threads) {
+        let mut subagent_child_ids: HashSet<String> = HashSet::new();
+        if table_exists(&conn, "orchestration_v2_projection_subagents") {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT child_thread_id FROM orchestration_v2_projection_subagents WHERE child_thread_id IS NOT NULL",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for cid in rows.flatten() {
+                        if !cid.trim().is_empty() {
+                            subagent_child_ids.insert(cid);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut latest_runs: HashMap<String, RunSnapshot> = HashMap::new();
+        if table_exists(&conn, "orchestration_v2_projection_runs") {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT thread_id, status, completed_at, payload_json
+                 FROM orchestration_v2_projection_runs
+                 ORDER BY ordinal ASC, requested_at ASC, rowid ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    ))
+                }) {
+                    for (tid, status, completed_at, payload_raw) in rows.flatten() {
+                        let model = serde_json::from_str::<Value>(&payload_raw)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("modelSelection")
+                                    .and_then(|m| m.get("model"))
+                                    .and_then(Value::as_str)
+                                    .or_else(|| v.get("model").and_then(Value::as_str))
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_default();
+                        latest_runs.insert(
+                            tid,
+                            RunSnapshot {
+                                status,
+                                completed_at,
+                                model,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut waiting_threads: HashSet<String> = HashSet::new();
+        if table_exists(&conn, "orchestration_v2_projection_runtime_requests") {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT DISTINCT thread_id FROM orchestration_v2_projection_runtime_requests
+                 WHERE resolved_at IS NULL
+                   AND lower(status) NOT IN ('resolved', 'cancelled', 'canceled', 'completed', 'dismissed')",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for tid in rows.flatten() {
+                        waiting_threads.insert(tid);
+                    }
+                }
+            }
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT thread_id, project_id, title, created_at, updated_at, archived_at, deleted_at, payload_json
+                 FROM orchestration_v2_projection_threads
+                 ORDER BY created_at ASC, thread_id ASC",
+            )
+            .map_err(|e| format!("failed to query orchestration_v2_projection_threads: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                ))
+            })
+            .map_err(|e| format!("failed to read orchestration_v2_projection_threads: {e}"))?;
+
+        let mut threads = Vec::new();
+        let mut skipped_subagents = 0usize;
+        let mut skipped_deleted = 0usize;
+
+        for row in rows {
+            let (tid, pid, col_title, col_created, col_updated, col_archived, col_deleted, payload_raw) =
+                row.map_err(|e| format!("row decode error: {e}"))?;
+            let payload: Value = serde_json::from_str(&payload_raw).unwrap_or(Value::Null);
+
+            let is_deleted = col_deleted
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || payload
+                    .get("deletedAt")
+                    .and_then(Value::as_str)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+            if is_deleted {
+                skipped_deleted += 1;
+                continue;
+            }
+            if is_subagent_thread(&tid, &payload, &subagent_child_ids) {
+                skipped_subagents += 1;
+                continue;
+            }
+
+            let title_candidate = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| col_title.trim());
+            let title = if title_candidate.is_empty() {
+                tid.clone()
+            } else {
+                title_candidate.to_string()
+            };
+
+            let worktree_path = payload.get("worktreePath").and_then(Value::as_str);
+            let project = resolve_thread_project(&pid, worktree_path, &projects, &folder_repos);
+
+            let archived_at = col_archived
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    payload
+                        .get("archivedAt")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            let settled_at = payload
+                .get("settledAt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let settled = if payload.get("settled") == Some(&Value::Bool(true)) {
+                true
+            } else {
+                match payload.get("settledOverride").and_then(Value::as_str) {
+                    Some("settled") => true,
+                    Some("unsettled") => false,
+                    _ => settled_at.is_some(),
+                }
+            };
+
+            let snoozed_future = payload
+                .get("snoozedUntil")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339_epoch)
+                .map(|until| until > now)
+                .unwrap_or(false);
+            let waiting = waiting_threads.contains(&tid)
+                || payload.get("waitingForInput") == Some(&Value::Bool(true))
+                || json_truthy(payload.get("pendingRequestCount"))
+                || payload.get("blockedOnThreadWait") == Some(&Value::Bool(true))
+                || payload.get("snoozed") == Some(&Value::Bool(true))
+                || snoozed_future;
+
+            let run_snap = latest_runs.get(&tid);
+            let raw_status = run_snap
+                .map(|r| r.status.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    payload
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            let mapped_status =
+                map_t3_thread_status(&raw_status, settled, archived_at.is_some(), waiting)
+                    .to_string();
+
+            let model = payload
+                .get("modelSelection")
+                .and_then(|m| m.get("model"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("model").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    run_snap
+                        .map(|r| r.model.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+
+            let link = payload
+                .get("link")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    env_id.as_ref().map(|eid| {
+                        format!(
+                            "https://app.t3.codes/threads/{}/{}",
+                            percent_encode_component(eid),
+                            percent_encode_component(&tid)
+                        )
+                    })
+                });
+
+            let created_at = if !col_created.trim().is_empty() {
+                col_created.trim().to_string()
+            } else {
+                payload
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(now_iso8601)
+            };
+            let updated_at = if !col_updated.trim().is_empty() {
+                col_updated.trim().to_string()
+            } else {
+                payload
+                    .get("updatedAt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| created_at.clone())
+            };
+
+            let first_user_message =
+                query_first_user_message(&conn, has_v2_messages, has_v1_messages, &tid);
+
+            threads.push(T3MainThread {
+                thread_id: tid,
+                project_id: pid,
+                project,
+                title,
+                model,
+                link,
+                raw_status,
+                mapped_status,
+                created_at,
+                updated_at,
+                settled_at,
+                archived_at,
+                latest_run_completed_at: run_snap.and_then(|r| r.completed_at.clone()),
+                first_user_message,
+            });
+        }
+
+        return Ok(T3DbScan {
+            threads,
+            skipped_subagents,
+            skipped_deleted,
+        });
+    }
+
+    // Legacy v1 `projection_threads` fallback
+    let mut session_statuses: HashMap<String, String> = HashMap::new();
+    if table_exists(&conn, "projection_thread_sessions") {
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT thread_id, status FROM projection_thread_sessions")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (tid, st) in rows.flatten() {
+                    session_statuses.insert(tid, st);
+                }
+            }
+        }
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT thread_id, project_id, title, worktree_path, created_at, updated_at, deleted_at,
+                    archived_at, settled_override, settled_at,
+                    pending_approval_count, pending_user_input_count
+             FROM projection_threads
+             ORDER BY created_at ASC, thread_id ASC",
+        )
+        .map_err(|e| format!("failed to query projection_threads: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+            ))
+        })
+        .map_err(|e| format!("failed to read projection_threads: {e}"))?;
+
+    let mut threads = Vec::new();
+    let mut skipped_subagents = 0usize;
+    let mut skipped_deleted = 0usize;
+    let empty_set = HashSet::new();
+
+    for row in rows {
+        let (
+            tid,
+            pid,
+            col_title,
+            worktree_path,
+            col_created,
+            col_updated,
+            col_deleted,
+            col_archived,
+            settled_override,
+            settled_at,
+            pending_approval,
+            pending_input,
+        ) = row.map_err(|e| format!("row decode error: {e}"))?;
+        if col_deleted
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            skipped_deleted += 1;
+            continue;
+        }
+        if is_subagent_thread(&tid, &Value::Null, &empty_set) {
+            skipped_subagents += 1;
+            continue;
+        }
+        let settled = match settled_override.as_deref() {
+            Some("settled") => true,
+            Some("unsettled") => false,
+            _ => settled_at
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
+        };
+        let archived_at = col_archived.filter(|s| !s.trim().is_empty());
+        let waiting = pending_approval > 0 || pending_input > 0;
+        let raw_status = session_statuses.get(&tid).cloned().unwrap_or_default();
+        let mapped_status =
+            map_t3_thread_status(&raw_status, settled, archived_at.is_some(), waiting).to_string();
+        let project =
+            resolve_thread_project(&pid, worktree_path.as_deref(), &projects, &folder_repos);
+        let link = env_id.as_ref().map(|eid| {
+            format!(
+                "https://app.t3.codes/threads/{}/{}",
+                percent_encode_component(eid),
+                percent_encode_component(&tid)
+            )
+        });
+        let first_user_message =
+            query_first_user_message(&conn, has_v2_messages, has_v1_messages, &tid);
+        threads.push(T3MainThread {
+            thread_id: tid.clone(),
+            project_id: pid,
+            project,
+            title: if col_title.trim().is_empty() {
+                tid
+            } else {
+                col_title.trim().to_string()
+            },
+            model: String::new(),
+            link,
+            raw_status,
+            mapped_status,
+            created_at: col_created,
+            updated_at: col_updated,
+            settled_at: settled_at.filter(|s| !s.trim().is_empty()),
+            archived_at,
+            latest_run_completed_at: None,
+            first_user_message,
+        });
+    }
+
+    Ok(T3DbScan {
+        threads,
+        skipped_subagents,
+        skipped_deleted,
+    })
+}
+
+/// Sync top-level main-agent T3 Code threads from `db_path` (opened strictly
+/// read-only) into `tasks_dir`. Idempotent: deterministic threadId -> taskId,
+/// preserves immutable `createdAt`, avoids duplicating manual tasks already
+/// linked to a threadId, and does not touch unchanged task files.
+pub fn sync_t3_main_threads(
+    tasks_dir: &Path,
+    db_path: &Path,
+    dry_run: bool,
+) -> Result<SyncReport, String> {
+    let now = now_epoch();
+    let scan = load_t3_top_level_threads(db_path, now)?;
+    let mut report = SyncReport {
+        tasks_dir: tasks_dir.to_string_lossy().into_owned(),
+        t3_db: db_path.to_string_lossy().into_owned(),
+        dry_run,
+        scanned_top_level: scan.threads.len(),
+        skipped_subagents: scan.skipped_subagents,
+        skipped_deleted: scan.skipped_deleted,
+        ..Default::default()
+    };
+
+    let existing_tasks = load_all(tasks_dir)?;
+    let mut manual_thread_owners: HashMap<String, String> = HashMap::new();
+    let mut existing_by_id: BTreeMap<String, TaskRecord> = BTreeMap::new();
+    for task in existing_tasks {
+        if task.source != "t3" {
+            for tid in &task.thread_ids {
+                manual_thread_owners
+                    .entry(tid.clone())
+                    .or_insert_with(|| task.id.clone());
+            }
+        }
+        existing_by_id.insert(task.id.clone(), task);
+    }
+
+    for t in scan.threads {
+        if let Some(manual_id) = manual_thread_owners.get(&t.thread_id) {
+            if !report.linked_manual.iter().any(|x| x == manual_id) {
+                report.linked_manual.push(manual_id.clone());
+            }
+            continue;
+        }
+
+        let id = task_id_for_thread(&t.thread_id);
+        validate_task_id(&id)?;
+
+        let brief_body = t
+            .first_user_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(UNAVAILABLE_BRIEF_PLACEHOLDER);
+        let has_real_brief = brief_body != UNAVAILABLE_BRIEF_PLACEHOLDER;
+        let (extracted_constraints, extracted_acceptance_texts) = if has_real_brief {
+            extract_structured_brief(brief_body)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        if let Some(existing) = existing_by_id.get(&id) {
+            let bp = brief_path(tasks_dir, &id)?;
+            let existing_brief_body = fs::read_to_string(&bp)
+                .ok()
+                .and_then(|md| extract_brief_body(&md))
+                .unwrap_or_default();
+            let brief_was_unavailable = existing_brief_body.is_empty()
+                || existing_brief_body == UNAVAILABLE_BRIEF_PLACEHOLDER;
+            let brief_upgraded = brief_was_unavailable && has_real_brief;
+
+            let t3_updated_changed =
+                existing.t3_synced_updated_at.as_deref() != Some(t.updated_at.as_str());
+            let t3_status_changed =
+                existing.t3_synced_status.as_deref() != Some(t.mapped_status.as_str());
+            let title_changed = existing.title != t.title;
+            let project_changed =
+                existing.project != t.project || existing.project_id != t.project_id;
+            let model_changed = !t.model.is_empty() && existing.model != t.model;
+            let link_missing = t
+                .link
+                .as_ref()
+                .map(|l| !existing.links.iter().any(|x| x == l))
+                .unwrap_or(false);
+            let thread_missing = !existing.thread_ids.iter().any(|x| x == &t.thread_id);
+
+            if !t3_updated_changed
+                && !t3_status_changed
+                && !title_changed
+                && !project_changed
+                && !model_changed
+                && !link_missing
+                && !thread_missing
+                && !brief_upgraded
+            {
+                report.unchanged.push(id);
+                continue;
+            }
+
+            if dry_run {
+                report.updated.push(id);
+                continue;
+            }
+
+            let mut updated = existing.clone();
+            let prev_status = updated.status.clone();
+            updated.source = "t3".to_string();
+            updated.title = t.title.clone();
+            updated.project = t.project.clone();
+            updated.project_id = t.project_id.clone();
+            if !t.model.is_empty() {
+                updated.model = t.model.clone();
+            }
+            if thread_missing {
+                updated.thread_ids.push(t.thread_id.clone());
+            }
+            if let Some(l) = &t.link {
+                if !updated.links.iter().any(|x| x == l) {
+                    updated.links.push(l.clone());
+                }
+            }
+
+            let real_activity = t3_updated_changed || t3_status_changed;
+            if real_activity {
+                updated.status = t.mapped_status.clone();
+                match updated.status.as_str() {
+                    "archived" => {
+                        if updated.archived_at.is_none() {
+                            updated.archived_at = t
+                                .archived_at
+                                .clone()
+                                .or_else(|| t.settled_at.clone())
+                                .or_else(|| Some(t.updated_at.clone()));
+                        }
+                        if updated.closed_at.is_none() {
+                            updated.closed_at = t
+                                .settled_at
+                                .clone()
+                                .or_else(|| t.latest_run_completed_at.clone())
+                                .or_else(|| Some(t.updated_at.clone()));
+                        }
+                    }
+                    "done" => {
+                        updated.archived_at = None;
+                        if updated.closed_at.is_none() {
+                            updated.closed_at = t
+                                .latest_run_completed_at
+                                .clone()
+                                .or_else(|| Some(t.updated_at.clone()));
+                        }
+                    }
+                    _ => {
+                        updated.archived_at = None;
+                        updated.closed_at = None;
+                    }
+                }
+                let next_ts = max_timestamp(&updated.updated_at, &t.updated_at);
+                updated.updated_at = next_ts.clone();
+                updated.last_activity_at = max_timestamp(&updated.last_activity_at, &t.updated_at);
+            } else {
+                // Metadata-only sync (e.g. project name or link enriched without new T3 activity):
+                // keep lastActivityAt unchanged and never regress updatedAt backward.
+                updated.updated_at = max_timestamp(&updated.updated_at, &t.updated_at);
+            }
+
+            if brief_upgraded {
+                if updated.constraints.is_empty() {
+                    updated.constraints = extracted_constraints;
+                }
+                if updated.acceptance.is_empty() {
+                    updated.acceptance = extracted_acceptance_texts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, text)| AcceptanceItem {
+                            id: format!("ac-{}", idx + 1),
+                            text,
+                            status: "pending".to_string(),
+                            evidence: String::new(),
+                        })
+                        .collect();
+                }
+            }
+
+            updated.t3_synced_updated_at = Some(t.updated_at.clone());
+            updated.t3_synced_status = Some(t.mapped_status.clone());
+            save_task(tasks_dir, &updated)?;
+
+            if brief_upgraded {
+                let rendered = render_brief(&updated, brief_body);
+                atomic_write(&bp, rendered.as_bytes())?;
+            } else {
+                refresh_rendered_brief(tasks_dir, &updated)?;
+            }
+
+            if prev_status != updated.status || title_changed || brief_upgraded || project_changed {
+                append_log(
+                    tasks_dir,
+                    &updated.id,
+                    &LogEntry {
+                        timestamp: updated.updated_at.clone(),
+                        kind: "t3_synced".to_string(),
+                        message: format!(
+                            "synced from T3 thread (status: {} -> {}, raw={})",
+                            prev_status,
+                            updated.status,
+                            if t.raw_status.is_empty() {
+                                "-"
+                            } else {
+                                t.raw_status.as_str()
+                            }
+                        ),
+                        thread_id: Some(t.thread_id.clone()),
+                        details: Some(serde_json::json!({
+                            "t3UpdatedAt": t.updated_at,
+                            "rawStatus": t.raw_status,
+                            "mappedStatus": updated.status,
+                            "realActivity": real_activity,
+                            "briefUpgraded": brief_upgraded,
+                        })),
+                    },
+                )?;
+            }
+            report.updated.push(id);
+            continue;
+        }
+
+        if dry_run {
+            report.created.push(id);
+            continue;
+        }
+
+        let acceptance = extracted_acceptance_texts
+            .into_iter()
+            .enumerate()
+            .map(|(idx, text)| AcceptanceItem {
+                id: format!("ac-{}", idx + 1),
+                text,
+                status: "pending".to_string(),
+                evidence: String::new(),
+            })
+            .collect();
+        let closed_at = match t.mapped_status.as_str() {
+            "archived" => t
+                .settled_at
+                .clone()
+                .or_else(|| t.latest_run_completed_at.clone())
+                .or_else(|| Some(t.updated_at.clone())),
+            "done" => t
+                .latest_run_completed_at
+                .clone()
+                .or_else(|| Some(t.updated_at.clone())),
+            _ => None,
+        };
+        let archived_at = if t.mapped_status == "archived" {
+            t.archived_at
+                .clone()
+                .or_else(|| t.settled_at.clone())
+                .or_else(|| Some(t.updated_at.clone()))
+        } else {
+            None
+        };
+        let links = t.link.iter().cloned().collect();
+        let task = TaskRecord {
+            schema_version: TASK_SCHEMA_VERSION,
+            id: id.clone(),
+            title: t.title.clone(),
+            project: t.project.clone(),
+            project_id: t.project_id.clone(),
+            status: t.mapped_status.clone(),
+            source: "t3".to_string(),
+            model: t.model.clone(),
+            created_at: t.created_at.clone(),
+            updated_at: t.updated_at.clone(),
+            last_activity_at: t.updated_at.clone(),
+            closed_at,
+            archived_at,
+            stale_after_days: DEFAULT_STALE_AFTER_DAYS,
+            thread_ids: vec![t.thread_id.clone()],
+            constraints: extracted_constraints,
+            acceptance,
+            links,
+            owner: String::new(),
+            note: String::new(),
+            t3_synced_updated_at: Some(t.updated_at.clone()),
+            t3_synced_status: Some(t.mapped_status.clone()),
+        };
+
+        let dir = task_dir(tasks_dir, &id)?;
+        ensure_private_dir(tasks_dir)?;
+        ensure_private_dir(&dir)?;
+        save_task(tasks_dir, &task)?;
+        let rendered_brief = render_brief(&task, brief_body);
+        atomic_write(&brief_path(tasks_dir, &id)?, rendered_brief.as_bytes())?;
+        atomic_write(&artifacts_path(tasks_dir, &id)?, b"[]\n")?;
+        atomic_write(&log_path(tasks_dir, &id)?, b"")?;
+        append_log(
+            tasks_dir,
+            &id,
+            &LogEntry {
+                timestamp: task.created_at.clone(),
+                kind: "created".to_string(),
+                message: format!(
+                    "synced from T3 main-agent thread (status={}, raw={})",
+                    task.status,
+                    if t.raw_status.is_empty() {
+                        "-"
+                    } else {
+                        t.raw_status.as_str()
+                    }
+                ),
+                thread_id: Some(t.thread_id.clone()),
+                details: Some(serde_json::json!({
+                    "source": "t3",
+                    "t3CreatedAt": t.created_at,
+                    "t3UpdatedAt": t.updated_at,
+                    "rawStatus": t.raw_status,
+                    "mappedStatus": task.status,
+                    "briefAvailable": has_real_brief,
+                })),
+            },
+        )?;
+        report.created.push(id);
+    }
+
+    Ok(report)
+}
+
+/// Opportunistically sync main-agent T3 threads when `db_path` exists and
+/// contains a thread projection table. Missing DBs or DBs without thread
+/// tables (e.g. projects-only test fixtures) return `Ok(None)` cleanly.
+pub fn auto_sync_t3_if_available(
+    tasks_dir: &Path,
+    db_path: &Path,
+) -> Result<Option<SyncReport>, String> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let conn = match Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+    let has_threads = table_exists(&conn, "orchestration_v2_projection_threads")
+        || table_exists(&conn, "projection_threads");
+    drop(conn);
+    if !has_threads {
+        return Ok(None);
+    }
+    sync_t3_main_threads(tasks_dir, db_path, false).map(Some)
 }
 
 fn json_task_view(task: &TaskRecord, computed: &Computed) -> Value {
@@ -1063,6 +2489,12 @@ fn format_age(secs: i64) -> String {
 
 fn render_task_human(task: &TaskRecord, computed: &Computed) -> String {
     let mut labels = vec![format!("status={}", task.status)];
+    if task.source == "t3" {
+        labels.push("source=t3".to_string());
+    }
+    if !task.model.is_empty() {
+        labels.push(format!("model={}", task.model));
+    }
     if computed.stale {
         labels.push(format!("STALE(>={}日)", computed.stale_after_days));
     }
@@ -1110,7 +2542,7 @@ fn render_task_human(task: &TaskRecord, computed: &Computed) -> String {
 #[command(
     after_help = "保存構造: ~/.local/share/muse-ops/tasks/<task-id>/{task.json,brief.md,log.jsonl,artifacts.json}\n\
 既定表示: archived・stale(未完了かつ updatedAt から staleAfterDays[既定14日]以上経過)・done後30日超(archive候補)を除外します。\n\
---all で全件表示し、task show <id> は常に表示します。task migrate は ~/.config/muse-ops/todo.json をバックアップ後に移行します。"
+--all で全件表示し、task show <id> は常に表示します。task sync は T3 state DB からトップレベルのメインエージェントスレッドを読み取り専用で同期し、task list でも自動同期します（--no-sync で抑止）。task migrate は ~/.config/muse-ops/todo.json をバックアップ後に移行します。"
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -1118,6 +2550,12 @@ pub struct Args {
     /// Task store root (default ~/.local/share/muse-ops/tasks; overrides MUSE_OPS_TASKS_DIR)
     #[arg(long, global = true)]
     pub tasks_dir: Option<String>,
+    /// Path to T3 Code state sqlite (default ~/.t3/userdata/statev2.sqlite; overrides T3_DB_PATH)
+    #[arg(long, global = true)]
+    pub t3_db: Option<String>,
+    /// Skip automatic T3 main-agent thread sync on `task list`
+    #[arg(long, global = true)]
+    pub no_sync: bool,
     /// Machine-readable JSON output
     #[arg(long, global = true)]
     pub json: bool,
@@ -1267,6 +2705,12 @@ pub enum TaskAction {
     Archive {
         id: String,
     },
+    /// Sync top-level main-agent T3 Code threads from state sqlite (read-only) into the task store
+    Sync {
+        /// Preview sync counts and task IDs without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Migrate legacy todo.json manual tasks into the task store (with backup)
     Migrate,
 }
@@ -1403,6 +2847,16 @@ pub fn run(args: &Args) -> i32 {
                 Ok(0)
             }
             TaskAction::List { status } => {
+                if should_auto_sync_t3(
+                    args.t3_db.as_deref(),
+                    args.tasks_dir.as_deref(),
+                    args.no_sync,
+                ) {
+                    let db_path = resolve_t3_db_path(args.t3_db.as_deref());
+                    if let Err(err) = auto_sync_t3_if_available(&tasks_dir, &db_path) {
+                        eprintln!("warning: T3 task auto-sync failed: {err}");
+                    }
+                }
                 let mut tasks = load_all(&tasks_dir)?;
                 if let Some(s) = status.as_deref().filter(|s| !s.trim().is_empty()) {
                     if !valid_task_status(s.trim()) {
@@ -1413,7 +2867,9 @@ pub fn run(args: &Args) -> i32 {
                 if let Some(f) = args.project.as_deref().filter(|s| !s.trim().is_empty()) {
                     let f = f.trim().to_lowercase();
                     tasks.retain(|t| {
-                        t.project.to_lowercase().contains(&f) || t.id.to_lowercase().contains(&f)
+                        t.project.to_lowercase().contains(&f)
+                            || t.project_id.to_lowercase().contains(&f)
+                            || t.id.to_lowercase().contains(&f)
                     });
                 }
                 let mut views = Vec::new();
@@ -1770,6 +3226,47 @@ pub fn run(args: &Args) -> i32 {
                 }
                 Ok(0)
             }
+            TaskAction::Sync { dry_run } => {
+                let db_path = resolve_t3_db_path(args.t3_db.as_deref());
+                let report = sync_t3_main_threads(&tasks_dir, &db_path, *dry_run)?;
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "=== Muse Ops Task Sync{} ===",
+                        if *dry_run { " (dry-run)" } else { "" }
+                    );
+                    println!("T3 DB (read-only): {}", report.t3_db);
+                    println!("保存先: {}", report.tasks_dir);
+                    println!(
+                        "走査: トップレベル {}件 (サブエージェント除外 {}件 / 削除済み除外 {}件)",
+                        report.scanned_top_level, report.skipped_subagents, report.skipped_deleted
+                    );
+                    println!(
+                        "作成: {}件 / 更新: {}件 / 変化なし: {}件 / 既存手動タスク紐付け維持: {}件",
+                        report.created.len(),
+                        report.updated.len(),
+                        report.unchanged.len(),
+                        report.linked_manual.len()
+                    );
+                    for id in report.created.iter().take(20) {
+                        println!("  + created: {id}");
+                    }
+                    if report.created.len() > 20 {
+                        println!("  ... 他 {}件 created", report.created.len() - 20);
+                    }
+                    for id in report.updated.iter().take(20) {
+                        println!("  ~ updated: {id}");
+                    }
+                    if report.updated.len() > 20 {
+                        println!("  ... 他 {}件 updated", report.updated.len() - 20);
+                    }
+                }
+                Ok(0)
+            }
         }
     })();
     match result {
@@ -1920,7 +3417,10 @@ mod tests {
             id: "t-1".to_string(),
             title: "Sample".to_string(),
             project: "proj".to_string(),
+            project_id: String::new(),
             status: status.to_string(),
+            source: default_task_source(),
+            model: String::new(),
             created_at: "2026-01-01T00:00:00+00:00".to_string(),
             updated_at: updated_at.to_string(),
             last_activity_at: updated_at.to_string(),
@@ -1933,6 +3433,8 @@ mod tests {
             links: Vec::new(),
             owner: String::new(),
             note: String::new(),
+            t3_synced_updated_at: None,
+            t3_synced_status: None,
         }
     }
 
@@ -1977,5 +3479,56 @@ mod tests {
         let c = compute_with_mtime(&bad_ts, base + 15 * 86_400, None, Some(base));
         assert!(c.stale);
         assert_eq!(c.age_seconds, Some(15 * 86_400));
+    }
+
+    #[test]
+    fn deterministic_thread_task_id_and_status_mapping_and_brief_parser() {
+        let id1 = task_id_for_thread("mcp:launch:4cb7aa64f80b3126aa2b2b10c1ef1311");
+        let id2 = task_id_for_thread("mcp:launch:4cb7aa64f80b3126aa2b2b10c1ef1311");
+        assert_eq!(id1, id2);
+        assert!(id1.starts_with("t3-4cb7aa64-"));
+        validate_task_id(&id1).unwrap();
+
+        let a = task_id_for_thread("abc:def");
+        let b = task_id_for_thread("abc-def");
+        assert_ne!(a, b);
+        validate_task_id(&a).unwrap();
+        validate_task_id(&b).unwrap();
+
+        assert_eq!(map_t3_thread_status("running", false, false, false), "active");
+        assert_eq!(map_t3_thread_status("running", false, false, true), "waiting");
+        assert_eq!(map_t3_thread_status("approval", false, false, false), "waiting");
+        assert_eq!(map_t3_thread_status("failed", false, false, false), "blocked");
+        assert_eq!(map_t3_thread_status("interrupted", false, false, false), "blocked");
+        assert_eq!(map_t3_thread_status("completed", false, false, false), "done");
+        assert_eq!(map_t3_thread_status("completed", true, false, false), "archived");
+        assert_eq!(map_t3_thread_status("running", false, true, false), "archived");
+        assert_eq!(map_t3_thread_status("", false, false, false), "backlog");
+
+        let prompt = "前置き\n\n## 絶対禁止（違反したら即不合格）\n- Windows禁止\n- pushはしない\n```markdown\n## 受入条件\n- コードブロック内は無視\n```\n## 受入条件（項目別pass/fail）\n- [ ] cargo test 全パス\n- [x] live未変更\n## その他\n- 無関係箇条書き\n";
+        let (constraints, acceptance) = extract_structured_brief(prompt);
+        assert_eq!(constraints, vec!["Windows禁止", "pushはしない"]);
+        assert_eq!(acceptance, vec!["cargo test 全パス", "live未変更"]);
+
+        let casual = "discord webから特定のチャンネルの内容を１日ごとに要約させることは可能？";
+        let (c2, a2) = extract_structured_brief(casual);
+        assert!(c2.is_empty());
+        assert!(a2.is_empty());
+
+        // max_timestamp compares actual UTC instant across Z and +00:00 with sub-second precision
+        assert_eq!(
+            max_timestamp(
+                "2026-12-25T10:05:00.500000+00:00",
+                "2026-12-25T10:00:00.900Z"
+            ),
+            "2026-12-25T10:05:00.500000+00:00"
+        );
+        assert_eq!(
+            max_timestamp(
+                "2026-12-25T10:05:00.100Z",
+                "2026-12-25T10:05:00.900Z"
+            ),
+            "2026-12-25T10:05:00.900Z"
+        );
     }
 }

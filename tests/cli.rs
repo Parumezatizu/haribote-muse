@@ -53,6 +53,7 @@ fn help_works_for_root_and_subcommands() {
         vec!["task", "verify", "--help"],
         vec!["task", "touch", "--help"],
         vec!["task", "archive", "--help"],
+        vec!["task", "sync", "--help"],
         vec!["task", "migrate", "--help"],
     ] {
         let out = Command::new(bin()).args(&args).output().unwrap();

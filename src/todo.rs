@@ -77,6 +77,9 @@ pub struct Args {
     /// Override task stale threshold in days (default: task staleAfterDays / 14)
     #[arg(long, global = true)]
     pub stale_after_days: Option<u64>,
+    /// Skip automatic T3 main-agent thread sync into the task store
+    #[arg(long, global = true)]
+    pub no_sync: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -1051,7 +1054,11 @@ fn task_record_to_item(
         } else {
             task.project.clone()
         },
-        project_id: None,
+        project_id: if task.project_id.trim().is_empty() {
+            None
+        } else {
+            Some(task.project_id.clone())
+        },
         title: task.title.clone(),
         status: status.to_string(),
         group: group.to_string(),
@@ -1061,7 +1068,11 @@ fn task_record_to_item(
         } else {
             Some(task.owner.clone())
         },
-        model: None,
+        model: if task.model.trim().is_empty() {
+            None
+        } else {
+            Some(task.model.clone())
+        },
         note: if task.note.is_empty() {
             None
         } else {
@@ -1229,6 +1240,19 @@ fn build_dashboard(args: &Args) -> Dashboard {
         }
     }
 
+    let mut db_synced_report: Option<task_store::SyncReport> = None;
+    if task_store::should_auto_sync_t3(
+        args.t3_db.as_deref(),
+        args.tasks_dir.as_deref(),
+        args.no_sync,
+    ) {
+        let db_path = t3_db_path(args);
+        match task_store::auto_sync_t3_if_available(&tasks_dir, &db_path) {
+            Ok(rep) => db_synced_report = rep,
+            Err(err) => warnings.push(err),
+        }
+    }
+
     let stored_tasks = match task_store::load_all(&tasks_dir) {
         Ok(tasks) => tasks,
         Err(err) => {
@@ -1237,54 +1261,82 @@ fn build_dashboard(args: &Args) -> Dashboard {
         }
     };
 
-    let t3_bin = resolve_t3_bin(args);
-    let timeout = t3_timeout(args);
-    let cache_path = cache_file_path(args);
+    let (threads, t3_status) = if let Some(rep) = &db_synced_report {
+        (
+            Vec::new(),
+            T3Status {
+                ok: true,
+                source: "sqlite".to_string(),
+                error: None,
+                fetched_at: Some(now_iso8601()),
+                thread_count: rep.scanned_top_level,
+            },
+        )
+    } else {
+        let t3_bin = resolve_t3_bin(args);
+        let timeout = t3_timeout(args);
+        let cache_path = cache_file_path(args);
 
-    let (threads, t3_status) = match fetch_t3_threads(args, &t3_bin, timeout) {
-        Ok((threads, fetch_warnings)) => {
-            warnings.extend(fetch_warnings);
-            let fetched_at = now_iso8601();
-            save_cache(&cache_path, &fetched_at, &threads);
-            let count = threads.len();
-            (
-                threads,
-                T3Status {
-                    ok: true,
-                    source: "live".to_string(),
-                    error: None,
-                    fetched_at: Some(fetched_at),
-                    thread_count: count,
-                },
-            )
-        }
-        Err(err) => {
-            if let Some(cache) = load_cache(&cache_path) {
-                let count = cache.threads.len();
+        match fetch_t3_threads(args, &t3_bin, timeout) {
+            Ok((threads, fetch_warnings)) => {
+                warnings.extend(fetch_warnings);
+                let fetched_at = now_iso8601();
+                save_cache(&cache_path, &fetched_at, &threads);
+                let count = threads.len();
                 (
-                    cache.threads,
+                    threads,
                     T3Status {
-                        ok: false,
-                        source: "cache".to_string(),
-                        error: Some(err),
-                        fetched_at: Some(cache.fetched_at),
+                        ok: true,
+                        source: "live".to_string(),
+                        error: None,
+                        fetched_at: Some(fetched_at),
                         thread_count: count,
                     },
                 )
-            } else {
-                (
-                    Vec::new(),
-                    T3Status {
-                        ok: false,
-                        source: "none".to_string(),
-                        error: Some(err),
-                        fetched_at: None,
-                        thread_count: 0,
-                    },
-                )
+            }
+            Err(err) => {
+                if let Some(cache) = load_cache(&cache_path) {
+                    let count = cache.threads.len();
+                    (
+                        cache.threads,
+                        T3Status {
+                            ok: false,
+                            source: "cache".to_string(),
+                            error: Some(err),
+                            fetched_at: Some(cache.fetched_at),
+                            thread_count: count,
+                        },
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        T3Status {
+                            ok: false,
+                            source: "none".to_string(),
+                            error: Some(err),
+                            fetched_at: None,
+                            thread_count: 0,
+                        },
+                    )
+                }
             }
         }
     };
+
+    let mut manual_claimed_threads: HashSet<String> = HashSet::new();
+    let mut all_task_claimed_threads: HashSet<String> = HashSet::new();
+    let mut task_by_thread: BTreeMap<String, &task_store::TaskRecord> = BTreeMap::new();
+    for task in &stored_tasks {
+        for tid in &task.thread_ids {
+            all_task_claimed_threads.insert(tid.clone());
+            if task.source == "t3" {
+                task_by_thread.entry(tid.clone()).or_insert(task);
+            } else {
+                manual_claimed_threads.insert(tid.clone());
+                task_by_thread.insert(tid.clone(), task);
+            }
+        }
+    }
 
     let events_path = events::resolve_events_path(args.events_file.as_deref());
     let events = match events::load_events(&events_path) {
@@ -1305,6 +1357,11 @@ fn build_dashboard(args: &Args) -> Dashboard {
     let project_name_map: BTreeMap<String, String> =
         load_project_names(&t3_db_path(args)).into_iter().collect();
     let event_project = |ev: &CompletionEvent| -> String {
+        if let Some(task) = task_by_thread.get(&ev.thread_id) {
+            if !task.project.trim().is_empty() {
+                return task.project.clone();
+            }
+        }
         if let Some(thread) = threads.iter().find(|t| t.thread_id == ev.thread_id) {
             return thread.project.clone();
         }
@@ -1327,25 +1384,84 @@ fn build_dashboard(args: &Args) -> Dashboard {
     let project_filter = args.project.as_deref().filter(|v| !v.trim().is_empty());
     let mut items = Vec::new();
     let mut handled_event_threads: HashSet<String> = HashSet::new();
+    let mut unprocessed_event_threads: HashSet<String> = HashSet::new();
+    let mut verified_event_threads: HashSet<String> = HashSet::new();
     for ev in &events {
         if ev.state == "dismissed" {
             continue;
         }
         handled_event_threads.insert(ev.thread_id.clone());
-        if ev.is_verified() && !args.all {
+        if ev.is_verified() {
+            verified_event_threads.insert(ev.thread_id.clone());
+            if all_task_claimed_threads.contains(&ev.thread_id) {
+                // Represented by its linked task record (avoid duplicate rows under --all).
+                continue;
+            }
+            if !args.all {
+                continue;
+            }
+            let project = event_project(ev);
+            if let Some(f) = project_filter {
+                if !project_matches(&project, &ev.project_id, f) {
+                    continue;
+                }
+            }
+            items.push(event_to_item(ev, project, now));
             continue;
         }
+
+        unprocessed_event_threads.insert(ev.thread_id.clone());
         let project = event_project(ev);
         if let Some(f) = project_filter {
-            if !project_matches(&project, &ev.project_id, f) {
+            let matches_ev = project_matches(&project, &ev.project_id, f);
+            let matches_task = task_by_thread
+                .get(&ev.thread_id)
+                .map(|t| {
+                    project_matches(&t.project, &t.id, f)
+                        || (!t.project_id.is_empty() && project_matches(&t.project, &t.project_id, f))
+                })
+                .unwrap_or(false);
+            if !matches_ev && !matches_task {
                 continue;
             }
         }
-        items.push(event_to_item(ev, project, now));
+        let mut item = event_to_item(ev, project, now);
+        if let Some(linked_task) = task_by_thread.get(&ev.thread_id) {
+            if item.constraints.is_empty() {
+                item.constraints = linked_task.constraints.clone();
+            }
+            if item.link.is_none() {
+                item.link = linked_task.links.first().cloned();
+            }
+            if item.model.is_none() && !linked_task.model.trim().is_empty() {
+                item.model = Some(linked_task.model.clone());
+            }
+        }
+        items.push(item);
     }
     for task in &stored_tasks {
+        if task.source == "t3"
+            && !task.thread_ids.is_empty()
+            && task
+                .thread_ids
+                .iter()
+                .all(|tid| manual_claimed_threads.contains(tid))
+        {
+            continue;
+        }
+        if !task.thread_ids.is_empty()
+            && task
+                .thread_ids
+                .iter()
+                .all(|tid| unprocessed_event_threads.contains(tid))
+        {
+            continue;
+        }
         if let Some(f) = project_filter {
-            if !project_matches(&task.project, &task.id, f) {
+            let matched = project_matches(&task.project, &task.id, f)
+                || (!task.project_id.is_empty()
+                    && project_matches(&task.project, &task.project_id, f));
+            if !matched {
                 continue;
             }
         }
@@ -1353,10 +1469,30 @@ fn build_dashboard(args: &Args) -> Dashboard {
         if !args.all && !computed.default_visible {
             continue;
         }
-        items.push(task_record_to_item(task, &computed));
+        let mut item = task_record_to_item(task, &computed);
+        if task
+            .thread_ids
+            .iter()
+            .any(|tid| verified_event_threads.contains(tid))
+        {
+            item.inbox_state = Some("verified".to_string());
+        }
+        items.push(item);
     }
     for thread in &threads {
-        if handled_event_threads.contains(&thread.thread_id) {
+        if handled_event_threads.contains(&thread.thread_id)
+            || all_task_claimed_threads.contains(&thread.thread_id)
+        {
+            continue;
+        }
+        if thread
+            .parent_thread_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            || thread.thread_id.starts_with("thread:subagent:")
+            || thread.thread_id.starts_with("thread:delegated-task:")
+        {
             continue;
         }
         if thread.settled && !args.all {
@@ -1407,6 +1543,7 @@ fn render_human(dash: &Dashboard) -> String {
     out.push_str("=== Muse TODO ダッシュボード ===\n");
     out.push_str(&format!("生成: {}\n", dash.generated_at));
     let t3_line = match dash.t3.source.as_str() {
+        "sqlite" => format!("T3: sqlite ({} top-level threads)", dash.t3.thread_count),
         "live" => format!("T3: live ({} threads)", dash.t3.thread_count),
         "cache" => format!(
             "T3: キャッシュ (fetchedAt: {}, {} threads) — {}",
@@ -1515,10 +1652,8 @@ fn render_human(dash: &Dashboard) -> String {
             if let Some(link) = &item.link {
                 out.push_str(&format!("      link: {link}\n"));
             }
-            if item.source == "t3" || item.source == "inbox" {
-                if let Some(tid) = &item.thread_id {
-                    out.push_str(&format!("      threadId: {tid}\n"));
-                }
+            if let Some(tid) = &item.thread_id {
+                out.push_str(&format!("      threadId: {tid}\n"));
             }
         }
         out.push('\n');
@@ -1631,13 +1766,11 @@ fn render_html(dash: &Dashboard) -> String {
                     html_escape(link)
                 ));
             }
-            if item.source == "t3" || item.source == "inbox" {
-                if let Some(tid) = &item.thread_id {
-                    body.push_str(&format!(
-                        "<div class=\"id\">threadId: {}</div>",
-                        html_escape(tid)
-                    ));
-                }
+            if let Some(tid) = &item.thread_id {
+                body.push_str(&format!(
+                    "<div class=\"id\">threadId: {}</div>",
+                    html_escape(tid)
+                ));
             }
             body.push_str("</article>");
         }

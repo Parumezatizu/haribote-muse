@@ -137,20 +137,37 @@ hermes cron create "every 1m" --name "t3-watch-<name>" --no-agent \
 
 - `task.json` — メタデータ
   - `schemaVersion`: `1`
-  - `id`, `title`, `project`
+  - `id`, `title`, `project`（T3 `task_folders` の単一リポジトリ名または `projection_projects` 名）, `projectId`（任意）
+  - `source`: `"manual"`（手動・レガシー移行） | `"t3"`（T3 メインエージェント自動同期）
+  - `model`: T3 モデル名（`source="t3"` 時、任意）
   - `status`: `backlog | active | waiting | blocked | done | archived`
-  - `createdAt`: ISO8601 UTC（作成時のみ設定・以後不変）
-  - `updatedAt`: ISO8601 UTC（`note` / `update` / `verify` / イベント紐付け / `status`変更 / `touch` / `archive` 等あらゆる変更で更新）
-  - `lastActivityAt`: ISO8601 UTC（T3 完了検知 / ユーザー操作 / メモ追記 / 検証等の実活動で更新。`task update --no-activity` でメタデータのみ変更した場合は据え置き）
+  - `createdAt`: ISO8601 UTC（作成時のみ設定・以後不変。T3 同期タスクは T3 側の作成時刻を保持）
+  - `updatedAt`: ISO8601 UTC（T3 更新・`note` / `update` / `verify` / イベント紐付け / `status`変更 / `touch` / `archive` 等の変更で更新。古い時刻へ逆行しない）
+  - `lastActivityAt`: ISO8601 UTC（T3 実活動 / 完了検知 / ユーザー操作 / メモ追記 / 検証等の実活動で更新。`task update --no-activity` 等のメタデータのみ変更では据え置き）
   - `closedAt`, `archivedAt`: nullable
   - `staleAfterDays`: 既定 `14`
   - `threadIds`: 紐づく T3 Code スレッド ID の配列
-  - `constraints`: 禁止事項・制約の配列（例: `["Windows禁止", "Linux上のみ"]`）
-  - `acceptance`: 受入条件の配列（`{"id", "text", "status": "pending|pass|fail|blocked", "evidence"}`）
+  - `constraints`: 禁止事項・制約の配列（例: `["Windows禁止", "Linux上のみ"]`。T3 依頼文の構造化見出しから抽出できた範囲のみ保存し、不明時は空配列 `[]`）
+  - `acceptance`: 受入条件の配列（`{"id", "text", "status": "pending|pass|fail|blocked", "evidence"}`。構造化見出しから抽出できた範囲のみ保存し、不明時は空配列 `[]`）
   - `links`: 関連 URL の配列
-- `brief.md` — 元の依頼・背景、制約・禁止事項、受入条件、リンク（人間可読 Markdown）
-- `log.jsonl` — 追記専用の判断・イベント・検証・ステータス履歴
+- `brief.md` — 元の依頼・背景（T3 初回ユーザーメッセージ全文。取得不能時は捏造せず `(取得不能: ...)` と明記）、制約・禁止事項、受入条件（未抽出時は `(未抽出)`）、リンク（人間可読 Markdown）
+- `log.jsonl` — 追記専用の判断・イベント・T3同期・検証・ステータス履歴
 - `artifacts.json` — 実在検証した証跡の配列（`path`, `sizeBytes`, `sha256`, `verifiedAt`, `verdict` [`pass|fail|unverified|blocked`], `note`）
+
+#### メインエージェント T3 スレッドの自動取り込み・同期（`task sync`）
+
+手動タスクだけでなく、**トップレベルで動くメインエージェント T3 スレッド**を一級対象として `~/.t3/userdata/statev2.sqlite`（`T3_DB_PATH` / `--t3-db`、常に `SQLITE_OPEN_READ_ONLY` で読取）からタスクストアへ自動生成・同期します。
+
+- **対象と除外**: `deleted_at` がある削除済みスレッド、およびサブエージェント/子スレッド（`lineage.parentThreadId` / `relationshipToParent="subagent"`、`orchestration_v2_projection_subagents.child_thread_id`、`thread:subagent:*` / `thread:delegated-task:*`）は除外し、トップレベルのメインエージェントスレッドのみを取り込みます。
+- **決定的 ID と冪等性**: `threadId` から決定的な `t3-<prefix>-<sha256_12>` を生成します。再実行しても重複ディレクトリを作らず、T3 側に変化がないタスクはファイルを一切書き換えません。既に手動タスクが同じ `threadId` を `threadIds` に持つ場合は重複生成せず手動タスクを維持します（`linkedManual`）。
+- **ステータスマッピング**:
+  - `settled` / `archivedAt` → `archived`
+  - `waiting` / `approval` / 未解決 `runtime_requests` / `waitingForInput` / `snoozed` → `waiting`
+  - `running` / `starting` / `queued` / `preparing` → `active`
+  - `failed` / `interrupted` / `cancelled` / `rolled_back` / `error`（未settle） → `blocked`
+  - `completed`（未settle） → `done`
+  - 実行前 / `idle` → `backlog`
+- **自動同期**: `muse-ops task sync` の明示実行に加え、`muse-ops task list` と `muse-ops todo` 実行時にも自動同期します（`--no-sync` で抑止可。`--tasks-dir` のみを分離指定して `--t3-db` / `T3_DB_PATH` を指定しない場合はグローバル DB を混ぜません）。
 
 #### 日時・stale・archive候補判定とデフォルト除外
 
@@ -161,16 +178,21 @@ hermes cron create "every 1m" --name "t3-watch-<name>" --no-agent \
   - 明示 ID 指定の `muse-ops task show <id>` は `stale` / `archived` であっても常に全情報を表示します。
 
 ```bash
-# 新規作成（禁止事項・受入条件・T3スレッド紐付けを永続化）
+# T3 state DB からトップレベルのメインエージェントスレッドを読み取り専用で同期（冪等）
+muse-ops task sync
+muse-ops task sync --t3-db ~/.t3/userdata/statev2.sqlite --dry-run --json
+
+# 新規作成（手動タスク: 禁止事項・受入条件・T3スレッド紐付けを永続化）
 muse-ops task new "Fuwarig Linux-only検証" --project Fuwarig --status active \
   --brief "Linux上のみで再検証を実施" \
   --constraint "Windows禁止" --constraint "Linux上のみ" \
   --acceptance "cargo test 全パス" --thread <threadId>
 
-# 一覧（既定は現役タスクのみ / --all で stale・archived・30日超done も表示）
+# 一覧（自動syncの上、既定は現役タスクのみ / --all で stale・archived・30日超done も表示）
 muse-ops task list
-muse-ops task list --project Fuwarig --json
+muse-ops task list --project fuwarig --json
 muse-ops task list --all
+muse-ops task list --no-sync
 
 # 明示参照（stale/archived でも常に表示）
 muse-ops task show <taskId>
@@ -193,27 +215,28 @@ muse-ops task migrate
 - **`event` / `inbox` 連携**: `thread-watch` / `event record` / `inbox verify <threadId>` / `inbox dismiss <threadId> --reason ...` 実行時、該当 `threadId` を `threadIds` に持つタスクがあれば `log.jsonl`（および `verify` / `dismiss` 時は `artifacts.json`）へ自動記録し、`updatedAt` / `lastActivityAt` を更新します。該当タスクが無い場合は従来通り動作します。
 
 ```bash
-# Live適用手順（バックアップ取得 → ビルド → 配置 → 既存todo移行）
+# Live適用手順（バックアップ取得 → ビルド → 配置 → 既存todo移行 → T3メインスレッド同期）
 cp -a ~/.local/bin/muse-ops ~/.local/bin/muse-ops.bak-$(date +%Y%m%d-%H%M%S)
 cargo build --release
 install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
 muse-ops task migrate
-muse-ops task list --all
+muse-ops task sync
+muse-ops task list
 muse-ops todo
 
 # ロールバック手順
 install -Dm755 ~/.local/bin/muse-ops.bak-YYYYMMDD-HHMMSS ~/.local/bin/muse-ops
 # todo.json を移行前状態へ戻す場合（task migrate が出力した .bak を指定）:
 cp -a ~/.config/muse-ops/todo.json.bak-YYYYMMDDTHHMMSS ~/.config/muse-ops/todo.json
-# ~/.local/share/muse-ops/tasks/ は旧バイナリから参照されないため残置しても影響なし（不要なら退避）
+# ~/.local/share/muse-ops/tasks/ は旧バイナリから参照されないため残置しても影響なし（不要なら mv で退避）
 ```
 
 ### `muse-ops todo`（TODO/案件ダッシュボード）
 
-Muse/Hermes の LLM・MCP・ゲートウェイに依存せず、ローカルファイルと T3 CLI だけで「今実行中 / 要確認 / 待ち・ブロック / 未着手 / 完了」を一覧表示します。
+Muse/Hermes の LLM・MCP・ゲートウェイに依存せず、ローカルファイルと T3 state DB / CLI だけで「今実行中 / 要確認 / 待ち・ブロック / 未着手 / 完了」を一覧表示します。
 
-- **タスクストア参照（SSOT）**: `~/.local/share/muse-ops/tasks/<task-id>/`（`MUSE_OPS_TASKS_DIR` / `--tasks-dir`）を実体として表示します。レガシー `~/.config/muse-ops/todo.json`（`MUSE_OPS_TODO_FILE` / `--todo-file`）に未移行タスクがある場合はバックアップ作成の上で自動移行します。既定では `archived`・`stale`（14日以上未更新の未完了タスク、`--stale-after-days` で上書き可）・完了後30日超の `done` タスクを除外し、`--all` 指定時のみラベル付きで表示します。
-- **T3 自動取り込み**: `T3_BIN` / `--t3-bin` → `~/.t3/runtime/versions/*/t3` の最新版 → `PATH` の `t3` を解決し、タイムアウト付きで `t3 thread list --json --project <id>` を実行します。プロジェクト一覧・名称は `~/.t3/userdata/statev2.sqlite` の `projection_projects` を読み取り専用で参照し、読めない場合は `t3 thread list --json` の単一プロジェクトにフォールバックします。
+- **タスクストア参照（SSOT）と T3 メインスレッド自動同期**: `~/.local/share/muse-ops/tasks/<task-id>/`（`MUSE_OPS_TASKS_DIR` / `--tasks-dir`）を実体として表示します。実行時にレガシー `todo.json` の自動移行と、`~/.t3/userdata/statev2.sqlite`（`T3_DB_PATH` / `--t3-db`）からのトップレベルメインエージェントスレッド自動同期（`--no-sync` で抑止可）を行います。同じ `threadId` に対する `todo` / `inbox` / 手動タスク / 自動同期タスクの重複表示は自動排除され、手動タスクで明示紐付け済みの `threadId` は手動タスクが優先されます。既定では `archived`（settle済みT3スレッド含む）・`stale`（14日以上未更新の未完了タスク、`--stale-after-days` で上書き可）・完了後30日超の `done` タスクを除外し、`--all` 指定時のみラベル付きで表示します。
+- **T3 CLI フォールバック**: T3 state DB にスレッド投影テーブルが無い環境や `--no-sync` 指定時は、`T3_BIN` / `--t3-bin` → `~/.t3/runtime/versions/*/t3` の最新版 → `PATH` の `t3` を解決し、タイムアウト付きで `t3 thread list --json --project <id>` を実行します。
 - **分類**: `running`（未settle）→ 今実行中、`waitingForInput`/blocked/snoozed → 待ち・ブロック、完了/失敗/中断だが未settle → 要確認、settled → 完了（既定では非表示、`--all` で表示）。`running` のまま `--stale-minutes`（既定30分、`MUSE_OPS_STALE_MINUTES`）以上更新がなければ `STALE` 表示。
 - **完了イベント受信箱**: `~/.local/share/muse-ops/events.jsonl`（`MUSE_OPS_EVENTS_FILE` / `--events-file`）に記録された未処理イベントを「要確認」の先頭に `[INBOX] 自動通知（未検証）` として表示します。検証済みイベントは既定では表示せず、`--all` で完了側に `verified` として表示します。`inbox` サマリ件数は JSON の `inbox` に出ます。
 - **キャッシュ**: ライブ取得成功時に `~/.local/share/muse-ops/todo-cache.json`（`MUSE_OPS_TODO_CACHE` / `--cache-file`）へ保存。T3 CLI 失敗・タイムアウト時はキャッシュにフォールバックし、キャッシュも無ければ手動タスクと受信箱だけを表示します。
