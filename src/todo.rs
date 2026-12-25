@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::events::{self, CompletionEvent};
+use crate::task_store;
 use crate::util::{
     create_parent_dir, expand_tilde, nonempty_env, now_iso8601, run_command_timeout, which,
 };
@@ -70,6 +71,12 @@ pub struct Args {
     /// Path to completion events JSONL (overrides MUSE_OPS_EVENTS_FILE)
     #[arg(long, global = true)]
     pub events_file: Option<String>,
+    /// Task store root (default ~/.local/share/muse-ops/tasks; overrides MUSE_OPS_TASKS_DIR)
+    #[arg(long, global = true)]
+    pub tasks_dir: Option<String>,
+    /// Override task stale threshold in days (default: task staleAfterDays / 14)
+    #[arg(long, global = true)]
+    pub stale_after_days: Option<u64>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -107,7 +114,7 @@ pub enum Action {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub struct Task {
+pub(crate) struct Task {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -131,9 +138,9 @@ fn default_manual_status() -> String {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
-struct ManualStore {
+pub(crate) struct ManualStore {
     #[serde(default)]
-    tasks: Vec<Task>,
+    pub(crate) tasks: Vec<Task>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -225,6 +232,11 @@ struct DashboardItem {
     watcher_summary: Option<bool>,
     summary: Option<String>,
     completed_at: Option<String>,
+    archived: bool,
+    archive_candidate: bool,
+    stale_after_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    constraints: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -264,6 +276,7 @@ struct InboxCounts {
 struct Dashboard {
     generated_at: String,
     stale_minutes: u64,
+    tasks_dir: String,
     project_filter: Option<String>,
     all: bool,
     t3: T3Status,
@@ -298,6 +311,33 @@ fn todo_file_path(args: &Args) -> PathBuf {
         "MUSE_OPS_TODO_FILE",
         xdg.join("muse-ops/todo.json"),
     )
+}
+
+fn tasks_dir_path(args: &Args) -> PathBuf {
+    task_store::resolve_tasks_dir(args.tasks_dir.as_deref())
+}
+
+/// Sync with legacy `todo.json` when `--todo-file` / `MUSE_OPS_TODO_FILE` is set
+/// or when neither `tasks_dir` nor `todo_file` is explicitly overridden.
+/// When `--tasks-dir` / `MUSE_OPS_TASKS_DIR` is isolated without an explicit
+/// `todo_file`, avoid touching the global default `~/.config/muse-ops/todo.json`.
+fn should_sync_legacy_todo(args: &Args) -> bool {
+    let explicit_todo = args
+        .todo_file
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .is_some()
+        || nonempty_env("MUSE_OPS_TODO_FILE").is_some();
+    if explicit_todo {
+        return true;
+    }
+    let explicit_tasks = args
+        .tasks_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .is_some()
+        || nonempty_env("MUSE_OPS_TASKS_DIR").is_some();
+    !explicit_tasks
 }
 
 fn cache_file_path(args: &Args) -> PathBuf {
@@ -400,7 +440,7 @@ fn latest_runtime_t3() -> Option<PathBuf> {
     versions.pop().map(|(_, _, p)| p)
 }
 
-fn load_manual_store(path: &Path) -> Result<ManualStore, String> {
+pub(crate) fn load_manual_store(path: &Path) -> Result<ManualStore, String> {
     if !path.exists() {
         return Ok(ManualStore::default());
     }
@@ -427,7 +467,7 @@ fn save_manual_store(path: &Path, store: &ManualStore) -> Result<(), String> {
     fs::write(path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-fn valid_manual_status(status: &str) -> bool {
+pub(crate) fn valid_manual_status(status: &str) -> bool {
     matches!(status, "backlog" | "active" | "waiting" | "blocked" | "done")
 }
 
@@ -475,22 +515,53 @@ fn add_task(store: &mut ManualStore, args: &Args) -> Result<(), String> {
             "invalid status '{status}' (expected backlog|active|waiting|blocked|done)"
         ));
     }
+    let tasks_dir = tasks_dir_path(args);
+    let existing_tasks = task_store::load_all(&tasks_dir)?;
     let task_id = id
         .filter(|v| !v.trim().is_empty())
         .map(|v| v.trim().to_string())
         .unwrap_or_else(|| generate_task_id(&store.tasks));
-    if store.tasks.iter().any(|t| t.id == task_id) {
+    if store.tasks.iter().any(|t| t.id == task_id)
+        || existing_tasks.iter().any(|t| t.id == task_id)
+    {
         return Err(format!("task id '{task_id}' already exists"));
     }
+    let updated_at = now_iso8601();
+    let project_value = project.unwrap_or_else(|| "general".to_string());
+    let note_value = note.unwrap_or_default();
+    let link_value = link.unwrap_or_default();
+    // Task store is the entity; legacy todo.json is kept as a compatibility mirror.
+    task_store::create_task(
+        &tasks_dir,
+        task_store::NewTaskInput {
+            id: Some(task_id.clone()),
+            title: title.clone(),
+            project: project_value.clone(),
+            status: status.clone(),
+            brief: note_value.clone(),
+            acceptance: Vec::new(),
+            constraints: Vec::new(),
+            thread_ids: Vec::new(),
+            links: if link_value.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![link_value.clone()]
+            },
+            stale_after_days: args.stale_after_days,
+            owner: owner.clone().unwrap_or_default(),
+            note: note_value.clone(),
+        },
+        Some(updated_at.clone()),
+    )?;
     let task = Task {
         id: task_id,
         title,
-        project: project.unwrap_or_else(|| "general".to_string()),
+        project: project_value,
         status,
         owner: owner.unwrap_or_default(),
-        note: note.unwrap_or_default(),
-        link: link.unwrap_or_default(),
-        updated_at: now_iso8601(),
+        note: note_value,
+        link: link_value,
+        updated_at,
     };
     println!(
         "追加しました: {} {} (status={}, project={})",
@@ -500,33 +571,85 @@ fn add_task(store: &mut ManualStore, args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn transition_task(store: &mut ManualStore, id: &str, new_status: &str) -> Result<(), String> {
-    let task = store
-        .tasks
-        .iter_mut()
-        .find(|t| t.id == id)
-        .ok_or_else(|| format!("task '{id}' not found"))?;
-    task.status = new_status.to_string();
-    task.updated_at = now_iso8601();
+fn transition_task(
+    store: &mut ManualStore,
+    args: &Args,
+    id: &str,
+    new_status: &str,
+    sync_legacy: bool,
+) -> Result<bool, String> {
+    let tasks_dir = tasks_dir_path(args);
+    if sync_legacy {
+        let legacy_path = todo_file_path(args);
+        if legacy_path.exists() {
+            let _ = task_store::migrate_legacy(&tasks_dir, &legacy_path, None);
+        }
+    }
+    let mut record = task_store::load_task(&tasks_dir, id)?;
+    let now = now_iso8601();
+    record.status = new_status.to_string();
+    record.updated_at = now.clone();
+    record.last_activity_at = now.clone();
+    if new_status == "done" {
+        record.closed_at = Some(now.clone());
+    } else {
+        record.closed_at = None;
+        if new_status == "backlog" {
+            record.archived_at = None;
+        }
+    }
+    task_store::save_task(&tasks_dir, &record)?;
+    task_store::append_log(
+        &tasks_dir,
+        &record.id,
+        &task_store::LogEntry {
+            timestamp: now.clone(),
+            kind: "status".to_string(),
+            message: format!("status changed to {new_status} via muse-ops todo"),
+            thread_id: None,
+            details: None,
+        },
+    )?;
+    let mut legacy_updated = false;
+    if sync_legacy {
+        if let Some(task) = store.tasks.iter_mut().find(|t| t.id == id) {
+            task.status = new_status.to_string();
+            task.updated_at = now;
+            legacy_updated = true;
+        }
+    }
     let verb = match new_status {
         "done" => "完了にしました",
         "backlog" => "再開しました",
         _ => "更新しました",
     };
-    println!("{verb}: {} {} (status={})", task.id, task.title, new_status);
-    Ok(())
+    println!("{verb}: {} {} (status={})", record.id, record.title, new_status);
+    Ok(legacy_updated)
 }
 
 fn handle_action(args: &Args) -> Result<(), String> {
+    let sync_legacy = should_sync_legacy_todo(args);
     let path = todo_file_path(args);
-    let mut store = load_manual_store(&path)?;
-    match args.action.as_ref() {
-        Some(Action::Add { .. }) => add_task(&mut store, args)?,
-        Some(Action::Done { id }) => transition_task(&mut store, id, "done")?,
-        Some(Action::Reopen { id }) => transition_task(&mut store, id, "backlog")?,
+    let mut store = if sync_legacy {
+        load_manual_store(&path)?
+    } else {
+        ManualStore::default()
+    };
+    let should_save_legacy = match args.action.as_ref() {
+        Some(Action::Add { .. }) => {
+            add_task(&mut store, args)?;
+            sync_legacy
+        }
+        Some(Action::Done { id }) => transition_task(&mut store, args, id, "done", sync_legacy)?,
+        Some(Action::Reopen { id }) => {
+            transition_task(&mut store, args, id, "backlog", sync_legacy)?
+        }
         _ => return Ok(()),
+    };
+    if should_save_legacy {
+        save_manual_store(&path, &store)?;
     }
-    save_manual_store(&path, &store)
+    Ok(())
 }
 
 fn load_project_names(db_path: &Path) -> Vec<(String, String)> {
@@ -877,7 +1000,7 @@ fn classify_manual_status(status: &str) -> &'static str {
     match status {
         "active" => "running",
         "waiting" | "blocked" => "waiting",
-        "done" => "done",
+        "done" | "archived" => "done",
         _ => "backlog",
     }
 }
@@ -904,7 +1027,10 @@ fn classify_t3_thread(t: &ThreadEntry) -> &'static str {
     "review"
 }
 
-fn task_to_item(task: &Task, now: i64) -> DashboardItem {
+fn task_record_to_item(
+    task: &task_store::TaskRecord,
+    computed: &task_store::Computed,
+) -> DashboardItem {
     let status = if task.status.trim().is_empty() {
         "backlog"
     } else {
@@ -917,9 +1043,9 @@ fn task_to_item(task: &Task, now: i64) -> DashboardItem {
         Some(task.updated_at.clone())
     };
     DashboardItem {
-        source: "manual".to_string(),
+        source: "task".to_string(),
         id: task.id.clone(),
-        thread_id: None,
+        thread_id: task.thread_ids.first().cloned(),
         project: if task.project.trim().is_empty() {
             "general".to_string()
         } else {
@@ -941,21 +1067,21 @@ fn task_to_item(task: &Task, now: i64) -> DashboardItem {
         } else {
             Some(task.note.clone())
         },
-        link: if task.link.is_empty() {
-            None
-        } else {
-            Some(task.link.clone())
-        },
-        updated_at: updated.clone(),
-        age_seconds: age_seconds(updated.as_deref(), now),
-        stale: false,
+        link: task.links.first().cloned(),
+        updated_at: updated,
+        age_seconds: computed.age_seconds,
+        stale: computed.stale,
         settled: None,
         waiting_for_input: None,
         item_count: None,
         inbox_state: None,
         watcher_summary: None,
         summary: None,
-        completed_at: None,
+        completed_at: task.closed_at.clone(),
+        archived: computed.archived,
+        archive_candidate: computed.archive_candidate,
+        stale_after_days: Some(computed.stale_after_days),
+        constraints: task.constraints.clone(),
     }
 }
 
@@ -1026,6 +1152,10 @@ fn event_to_item(
         watcher_summary: Some(ev.watcher_summary),
         summary,
         completed_at: updated,
+        archived: false,
+        archive_candidate: false,
+        stale_after_days: None,
+        constraints: Vec::new(),
     }
 }
 
@@ -1077,20 +1207,33 @@ fn thread_to_item(t: &ThreadEntry, now: i64, stale_minutes: u64) -> DashboardIte
         watcher_summary: None,
         summary: None,
         completed_at: None,
+        archived: false,
+        archive_candidate: false,
+        stale_after_days: None,
+        constraints: Vec::new(),
     }
 }
 
 fn build_dashboard(args: &Args) -> Dashboard {
     let now = now_epoch();
     let stale = stale_minutes(args);
-    let warnings = Vec::new();
-    let mut warnings = warnings;
+    let mut warnings = Vec::new();
+    let tasks_dir = tasks_dir_path(args);
 
-    let manual_store = match load_manual_store(&todo_file_path(args)) {
-        Ok(store) => store,
+    if should_sync_legacy_todo(args) {
+        let legacy_path = todo_file_path(args);
+        if legacy_path.exists() {
+            if let Err(err) = task_store::migrate_legacy(&tasks_dir, &legacy_path, None) {
+                warnings.push(err);
+            }
+        }
+    }
+
+    let stored_tasks = match task_store::load_all(&tasks_dir) {
+        Ok(tasks) => tasks,
         Err(err) => {
             warnings.push(err);
-            ManualStore::default()
+            Vec::new()
         }
     };
 
@@ -1200,13 +1343,17 @@ fn build_dashboard(args: &Args) -> Dashboard {
         }
         items.push(event_to_item(ev, project, now));
     }
-    for task in &manual_store.tasks {
+    for task in &stored_tasks {
         if let Some(f) = project_filter {
-            if !project_matches(&task.project, "", f) {
+            if !project_matches(&task.project, &task.id, f) {
                 continue;
             }
         }
-        items.push(task_to_item(task, now));
+        let computed = task_store::compute(task, now, args.stale_after_days);
+        if !args.all && !computed.default_visible {
+            continue;
+        }
+        items.push(task_record_to_item(task, &computed));
     }
     for thread in &threads {
         if handled_event_threads.contains(&thread.thread_id) {
@@ -1244,6 +1391,7 @@ fn build_dashboard(args: &Args) -> Dashboard {
     Dashboard {
         generated_at: now_iso8601(),
         stale_minutes: stale,
+        tasks_dir: tasks_dir.to_string_lossy().into_owned(),
         project_filter: project_filter.map(str::to_string),
         all: args.all,
         t3: t3_status,
@@ -1277,7 +1425,7 @@ fn render_human(dash: &Dashboard) -> String {
         out.push_str(&format!("プロジェクト絞り込み: {f}\n"));
     }
     if dash.all {
-        out.push_str("settle済みT3スレッドも表示\n");
+        out.push_str("settle済みT3スレッド・stale/archivedタスクも表示\n");
     }
     out.push_str(&format!(
         "stale閾値: {}分 / 表示件数: {}\n",
@@ -1311,6 +1459,7 @@ fn render_human(dash: &Dashboard) -> String {
             let src = match item.source.as_str() {
                 "t3" => "T3",
                 "inbox" => "INBOX",
+                "task" => "TASK",
                 _ => "手動",
             };
             out.push_str(&format!("  - [{src}][{}] {}\n", item.project, item.title));
@@ -1338,9 +1487,25 @@ fn render_human(dash: &Dashboard) -> String {
                 meta.push("更新=不明".to_string());
             }
             if item.stale {
-                meta.push(format!("STALE(>{}分)", dash.stale_minutes));
+                if let Some(days) = item.stale_after_days {
+                    meta.push(format!("STALE(>={days}日)"));
+                } else {
+                    meta.push(format!("STALE(>{}分)", dash.stale_minutes));
+                }
+            }
+            if item.archived {
+                meta.push("ARCHIVED".to_string());
+            }
+            if item.archive_candidate {
+                meta.push(format!(
+                    "ARCHIVE候補(>{}日)",
+                    task_store::ARCHIVE_CANDIDATE_DAYS
+                ));
             }
             out.push_str(&format!("      {}\n", meta.join(" / ")));
+            if !item.constraints.is_empty() {
+                out.push_str(&format!("      制約: {}\n", item.constraints.join(" / ")));
+            }
             if let Some(note) = &item.note {
                 out.push_str(&format!("      note: {note}\n"));
             }
@@ -1414,11 +1579,18 @@ fn render_html(dash: &Dashboard) -> String {
             let title = html_escape(&item.title);
             body.push_str("<article class=\"item\">");
             body.push_str(&format!(
-                "<div class=\"title\">{}<span class=\"badge project\">{}</span><span class=\"badge src\">{}</span>{}</div>",
+                "<div class=\"title\">{}<span class=\"badge project\">{}</span><span class=\"badge src\">{}</span>{}{}{}</div>",
                 title,
                 html_escape(&item.project),
-                match item.source.as_str() { "t3" => "T3", "inbox" => "INBOX", _ => "手動" },
-                if item.stale { "<span class=\"badge stale\">STALE</span>" } else { "" }
+                match item.source.as_str() {
+                    "t3" => "T3",
+                    "inbox" => "INBOX",
+                    "task" => "TASK",
+                    _ => "手動",
+                },
+                if item.stale { "<span class=\"badge stale\">STALE</span>" } else { "" },
+                if item.archived { "<span class=\"badge stale\">ARCHIVED</span>" } else { "" },
+                if item.archive_candidate { "<span class=\"badge stale\">ARCHIVE候補</span>" } else { "" }
             ));
             if let Some(state) = &item.inbox_state {
                 let label = if state == "unprocessed" { "自動通知（未検証）" } else { "検証済み" };

@@ -2,6 +2,7 @@ mod discord_profile;
 mod events;
 mod service_watch;
 mod tailnet_forward;
+mod task_store;
 mod todo;
 mod thread_watch;
 mod thread_watch_ensure;
@@ -47,6 +48,9 @@ enum Commands {
     /// Inspect/verify/dismiss completion inbox events
     #[command(name = "inbox")]
     Inbox(events::InboxArgs),
+    /// Per-task persistent file store (task.json/brief.md/log.jsonl/artifacts.json)
+    #[command(name = "task")]
+    Task(task_store::Args),
 }
 
 #[tokio::main]
@@ -61,6 +65,7 @@ async fn main() -> ExitCode {
         Commands::Todo(args) => todo::run(&args),
         Commands::Event(args) => events::run_event(&args),
         Commands::Inbox(args) => events::run_inbox(&args),
+        Commands::Task(args) => task_store::run(&args),
     };
     ExitCode::from(code as u8)
 }

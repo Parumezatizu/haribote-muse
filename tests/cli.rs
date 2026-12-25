@@ -42,6 +42,18 @@ fn help_works_for_root_and_subcommands() {
         vec!["tailnet-forward", "--help"],
         vec!["discord-profile", "--help"],
         vec!["todo", "--help"],
+        vec!["event", "--help"],
+        vec!["inbox", "--help"],
+        vec!["task", "--help"],
+        vec!["task", "new", "--help"],
+        vec!["task", "list", "--help"],
+        vec!["task", "show", "--help"],
+        vec!["task", "update", "--help"],
+        vec!["task", "note", "--help"],
+        vec!["task", "verify", "--help"],
+        vec!["task", "touch", "--help"],
+        vec!["task", "archive", "--help"],
+        vec!["task", "migrate", "--help"],
     ] {
         let out = Command::new(bin()).args(&args).output().unwrap();
         assert!(out.status.success(), "args={args:?}");

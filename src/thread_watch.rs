@@ -67,6 +67,9 @@ pub struct Args {
     /// Path to the persistent completion events JSONL (overrides MUSE_OPS_EVENTS_FILE)
     #[arg(long)]
     pub events_file: Option<String>,
+    /// Task store root (default ~/.local/share/muse-ops/tasks; overrides MUSE_OPS_TASKS_DIR)
+    #[arg(long)]
+    pub tasks_dir: Option<String>,
 }
 
 pub fn resolve_bin(cli_override: Option<&str>, env_name: &str, cmd_name: &str) -> String {
@@ -471,10 +474,17 @@ pub fn run(args: &Args) -> i32 {
         "watcher",
     );
     let events_path = events::resolve_events_path(args.events_file.as_deref());
-    if let Err(err) = events::upsert_event(&events_path, event) {
-        // Leave no marker so the next cron tick retries recording the event.
-        eprintln!("warning: failed to record completion event: {err}");
-        return 0;
+    let saved_event = match events::upsert_event(&events_path, event) {
+        Ok(saved) => saved,
+        Err(err) => {
+            // Leave no marker so the next cron tick retries recording the event.
+            eprintln!("warning: failed to record completion event: {err}");
+            return 0;
+        }
+    };
+    let tasks_dir = crate::task_store::resolve_tasks_dir(args.tasks_dir.as_deref());
+    if let Err(err) = crate::task_store::record_completion_event(&tasks_dir, &saved_event) {
+        eprintln!("warning: failed to update linked task: {err}");
     }
 
     // Mark after the event is durable so a retry cannot duplicate the notification

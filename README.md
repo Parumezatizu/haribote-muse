@@ -18,7 +18,7 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 - **入口**: Discord DM → Hermes Gateway（受付・即答・タスク振り分け・承認仲介）
 - **実行**: T3 Code threads（リポジトリ作業） / Hermes `delegate_task`（非開発タスク）
 - **記憶（任意）**: `babelea-memory-consolidator` 等の外部長期記憶デーモン（Tier 1 SSOT / Tier 2 episodes / Tier 3 thread history）。エージェント固有の対話設定は Hermes 内蔵メモリに分離
-- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `service-watch` / `tailnet-forward` / `discord-profile` / `todo` / `event` / `inbox`）
+- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `service-watch` / `tailnet-forward` / `discord-profile` / `task` / `todo` / `event` / `inbox`）
 - **外部公開なし**: daemon は loopback、遠隔アクセスは Tailscale 等の閉域網限定（詳細は `docs/architecture.md`）
 
 ## ディレクトリ
@@ -26,7 +26,7 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 ```
 Cargo.toml / Cargo.lock              Rust crate（バイナリ名 muse-ops）
 src/                                 Rust 実装
-tests/                               結合テスト（cli.rs / discord_profile.rs）
+tests/                               結合テスト（cli.rs / discord_profile.rs / todo.rs / task_store.rs）
 scripts/muse-ops-thread-watch.sh     Hermes cron 用の薄いラッパー
 scripts/muse-ops-service-watch.sh    Hermes cron 用の薄いラッパー
 scripts/muse-ops-discord-profile.sh        Hermes cron 用の薄いラッパー
@@ -127,11 +127,92 @@ hermes cron create "every 1m" --name "t3-watch-<name>" --no-agent \
 | `STATE_DIR` | `--state-dir` | 任意 | `$HERMES_HOME/cache` | マーカーディレクトリ |
 | — | `--dry-run` | 任意 | `false` | 実行予定内容のみ表示 |
 
+### `muse-ops task`（タスク専用永続ストア / SSOT）
+
+会話コンテキストのコンパクションや新セッションで要件・禁止事項（例: `Windows禁止`、`Linux上のみ`）・受入条件・検証証跡が失われるのを防ぐため、タスクごとの専用ディレクトリを唯一の正（SSOT）として永続化します。
+
+#### 保存構造
+
+既定 `~/.local/share/muse-ops/tasks/<task-id>/`（`MUSE_OPS_TASKS_DIR` / `--tasks-dir` で上書き）配下に 4 ファイルを保持します（ディレクトリ権限 `0700`、ファイル権限 `0600`、一時ファイル `sync_all` + `rename` によるアトミック書き込み、秘密情報は保存しない）:
+
+- `task.json` — メタデータ
+  - `schemaVersion`: `1`
+  - `id`, `title`, `project`
+  - `status`: `backlog | active | waiting | blocked | done | archived`
+  - `createdAt`: ISO8601 UTC（作成時のみ設定・以後不変）
+  - `updatedAt`: ISO8601 UTC（`note` / `update` / `verify` / イベント紐付け / `status`変更 / `touch` / `archive` 等あらゆる変更で更新）
+  - `lastActivityAt`: ISO8601 UTC（T3 完了検知 / ユーザー操作 / メモ追記 / 検証等の実活動で更新。`task update --no-activity` でメタデータのみ変更した場合は据え置き）
+  - `closedAt`, `archivedAt`: nullable
+  - `staleAfterDays`: 既定 `14`
+  - `threadIds`: 紐づく T3 Code スレッド ID の配列
+  - `constraints`: 禁止事項・制約の配列（例: `["Windows禁止", "Linux上のみ"]`）
+  - `acceptance`: 受入条件の配列（`{"id", "text", "status": "pending|pass|fail|blocked", "evidence"}`）
+  - `links`: 関連 URL の配列
+- `brief.md` — 元の依頼・背景、制約・禁止事項、受入条件、リンク（人間可読 Markdown）
+- `log.jsonl` — 追記専用の判断・イベント・検証・ステータス履歴
+- `artifacts.json` — 実在検証した証跡の配列（`path`, `sizeBytes`, `sha256`, `verifiedAt`, `verdict` [`pass|fail|unverified|blocked`], `note`）
+
+#### 日時・stale・archive候補判定とデフォルト除外
+
+- **`stale` は保存値を信じず読み取り時に計算**: 未完了タスク（`done` / `archived` 以外）について `now - updatedAt >= staleAfterDays`（既定 14 日）で動的に判定します（`updatedAt` が破損している場合のみ `task.json` の mtime を補助参照）。
+- **`done` のアーカイブ候補**: `status == "done"` かつ `now - updatedAt > 30日` のタスクは `archiveCandidate` として扱います（自動削除はしません）。
+- **古いタスクをデフォルト参照しない**: `muse-ops task list` と `muse-ops todo` のデフォルト表示は、`archived`・`stale`（14日以上更新のない未完了タスク）・`archiveCandidate`（完了後30日超の `done` タスク）を除外し、更新が止まったプロジェクトを勝手に文脈や集計へ混ぜない設計です。
+  - `--all` を付けると除外対象も含めて表示し、`STALE(>=14日)` / `ARCHIVE候補(>30日)` / `ARCHIVED` ラベルを付与します。
+  - 明示 ID 指定の `muse-ops task show <id>` は `stale` / `archived` であっても常に全情報を表示します。
+
+```bash
+# 新規作成（禁止事項・受入条件・T3スレッド紐付けを永続化）
+muse-ops task new "Fuwarig Linux-only検証" --project Fuwarig --status active \
+  --brief "Linux上のみで再検証を実施" \
+  --constraint "Windows禁止" --constraint "Linux上のみ" \
+  --acceptance "cargo test 全パス" --thread <threadId>
+
+# 一覧（既定は現役タスクのみ / --all で stale・archived・30日超done も表示）
+muse-ops task list
+muse-ops task list --project Fuwarig --json
+muse-ops task list --all
+
+# 明示参照（stale/archived でも常に表示）
+muse-ops task show <taskId>
+muse-ops task show <taskId> --json
+
+# 更新・メモ追記・活動記録・実在証跡検証・アーカイブ
+muse-ops task update <taskId> --status waiting --add-thread <threadId> --add-constraint "pushしない"
+muse-ops task note <taskId> "Wine環境でのみ確認する方針に合意"
+muse-ops task verify <taskId> --path /path/to/artifact --verdict pass --acceptance ac-1 --note "実ファイル確認"
+muse-ops task touch <taskId> --reason "T3進捗確認"
+muse-ops task archive <taskId>
+
+# 既存 ~/.config/muse-ops/todo.json からの移行（移行前に自動バックアップ作成、冪等）
+muse-ops task migrate
+```
+
+#### 既存 `todo.json`・`inbox` との関係、Live適用・ロールバック
+
+- **既存 `todo.json` からの移行**: `muse-ops task migrate`（または `muse-ops todo` 初回実行時の自動移行）は、先に `~/.config/muse-ops/todo.json.bak-<timestamp>` へバックアップを作成してから、未移行タスクの `id` / `title` / `project` / `status` / `owner` / `note` / `link` / `updatedAt` を欠損なくタスクストアへ移行します（既存タスクディレクトリは上書きしません）。`muse-ops todo add/done/reopen` はタスクストアを更新しつつ互換ミラーとして `todo.json` も更新します。
+- **`event` / `inbox` 連携**: `thread-watch` / `event record` / `inbox verify <threadId>` / `inbox dismiss <threadId> --reason ...` 実行時、該当 `threadId` を `threadIds` に持つタスクがあれば `log.jsonl`（および `verify` / `dismiss` 時は `artifacts.json`）へ自動記録し、`updatedAt` / `lastActivityAt` を更新します。該当タスクが無い場合は従来通り動作します。
+
+```bash
+# Live適用手順（バックアップ取得 → ビルド → 配置 → 既存todo移行）
+cp -a ~/.local/bin/muse-ops ~/.local/bin/muse-ops.bak-$(date +%Y%m%d-%H%M%S)
+cargo build --release
+install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
+muse-ops task migrate
+muse-ops task list --all
+muse-ops todo
+
+# ロールバック手順
+install -Dm755 ~/.local/bin/muse-ops.bak-YYYYMMDD-HHMMSS ~/.local/bin/muse-ops
+# todo.json を移行前状態へ戻す場合（task migrate が出力した .bak を指定）:
+cp -a ~/.config/muse-ops/todo.json.bak-YYYYMMDDTHHMMSS ~/.config/muse-ops/todo.json
+# ~/.local/share/muse-ops/tasks/ は旧バイナリから参照されないため残置しても影響なし（不要なら退避）
+```
+
 ### `muse-ops todo`（TODO/案件ダッシュボード）
 
 Muse/Hermes の LLM・MCP・ゲートウェイに依存せず、ローカルファイルと T3 CLI だけで「今実行中 / 要確認 / 待ち・ブロック / 未着手 / 完了」を一覧表示します。
 
-- **手動タスクストア**: 既定 `~/.config/muse-ops/todo.json`（`MUSE_OPS_TODO_FILE` / `--todo-file` で上書き）。`{"tasks":[{"id","title","project","status","owner","note","link","updatedAt"}]}` 形式で人間が直接編集可能（素の配列も読めます）。`status` は `backlog|active|waiting|blocked|done`。
+- **タスクストア参照（SSOT）**: `~/.local/share/muse-ops/tasks/<task-id>/`（`MUSE_OPS_TASKS_DIR` / `--tasks-dir`）を実体として表示します。レガシー `~/.config/muse-ops/todo.json`（`MUSE_OPS_TODO_FILE` / `--todo-file`）に未移行タスクがある場合はバックアップ作成の上で自動移行します。既定では `archived`・`stale`（14日以上未更新の未完了タスク、`--stale-after-days` で上書き可）・完了後30日超の `done` タスクを除外し、`--all` 指定時のみラベル付きで表示します。
 - **T3 自動取り込み**: `T3_BIN` / `--t3-bin` → `~/.t3/runtime/versions/*/t3` の最新版 → `PATH` の `t3` を解決し、タイムアウト付きで `t3 thread list --json --project <id>` を実行します。プロジェクト一覧・名称は `~/.t3/userdata/statev2.sqlite` の `projection_projects` を読み取り専用で参照し、読めない場合は `t3 thread list --json` の単一プロジェクトにフォールバックします。
 - **分類**: `running`（未settle）→ 今実行中、`waitingForInput`/blocked/snoozed → 待ち・ブロック、完了/失敗/中断だが未settle → 要確認、settled → 完了（既定では非表示、`--all` で表示）。`running` のまま `--stale-minutes`（既定30分、`MUSE_OPS_STALE_MINUTES`）以上更新がなければ `STALE` 表示。
 - **完了イベント受信箱**: `~/.local/share/muse-ops/events.jsonl`（`MUSE_OPS_EVENTS_FILE` / `--events-file`）に記録された未処理イベントを「要確認」の先頭に `[INBOX] 自動通知（未検証）` として表示します。検証済みイベントは既定では表示せず、`--all` で完了側に `verified` として表示します。`inbox` サマリ件数は JSON の `inbox` に出ます。

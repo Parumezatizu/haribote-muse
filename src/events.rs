@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use sha2::{Digest, Sha256};
 
+use crate::task_store;
 use crate::util::{create_parent_dir, expand_tilde, nonempty_env, now_iso8601};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -328,6 +329,9 @@ pub struct EventArgs {
     /// Path to events.jsonl (overrides MUSE_OPS_EVENTS_FILE)
     #[arg(long, global = true)]
     pub events_file: Option<String>,
+    /// Task store root (default ~/.local/share/muse-ops/tasks; overrides MUSE_OPS_TASKS_DIR)
+    #[arg(long, global = true)]
+    pub tasks_dir: Option<String>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -404,6 +408,10 @@ pub fn run_event(args: &EventArgs) -> i32 {
             );
             match upsert_event(&path, event) {
                 Ok(saved) => {
+                    let tasks_dir = task_store::resolve_tasks_dir(args.tasks_dir.as_deref());
+                    if let Err(err) = task_store::record_completion_event(&tasks_dir, &saved) {
+                        eprintln!("warning: failed to update linked task for thread {}: {err}", saved.thread_id);
+                    }
                     if *json {
                         println!(
                             "{}",
@@ -433,6 +441,9 @@ pub struct InboxArgs {
     /// Path to events.jsonl (overrides MUSE_OPS_EVENTS_FILE)
     #[arg(long, global = true)]
     pub events_file: Option<String>,
+    /// Task store root (default ~/.local/share/muse-ops/tasks; overrides MUSE_OPS_TASKS_DIR)
+    #[arg(long, global = true)]
+    pub tasks_dir: Option<String>,
     /// Include verified/dismissed events (default only unprocessed)
     #[arg(long, global = true)]
     pub all: bool,
@@ -463,6 +474,12 @@ pub enum InboxAction {
     /// Mark an event as verified after checking the real thread/artifacts
     Verify {
         thread_id: String,
+        /// Optional local artifact path to verify and hash into linked task artifacts.json
+        #[arg(long)]
+        artifact: Option<String>,
+        /// Optional verification note recorded in linked task log/artifacts
+        #[arg(long)]
+        note: Option<String>,
     },
     /// Dismiss an event with a reason
     Dismiss {
@@ -585,18 +602,52 @@ pub fn run_inbox(args: &InboxArgs) -> i32 {
                     }
                 };
             }
-            InboxAction::Verify { thread_id } => {
+            InboxAction::Verify {
+                thread_id,
+                artifact,
+                note,
+            } => {
+                let tasks_dir = task_store::resolve_tasks_dir(args.tasks_dir.as_deref());
                 return match verify_event(&path, thread_id) {
                     Ok(ev) => {
+                        let updated_tasks = match task_store::record_inbox_event(
+                            &tasks_dir,
+                            thread_id,
+                            "inbox_verified",
+                            &ev,
+                            note.as_deref(),
+                            artifact.as_deref(),
+                        ) {
+                            Ok(ids) => ids,
+                            Err(err) => {
+                                eprintln!("warning: failed to update linked task: {err}");
+                                Vec::new()
+                            }
+                        };
                         if args.json {
+                            let mut out = event_to_json(&ev);
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.insert(
+                                    "updatedTasks".to_string(),
+                                    serde_json::to_value(&updated_tasks)
+                                        .unwrap_or(serde_json::Value::Null),
+                                );
+                            }
                             println!(
                                 "{}",
-                                serde_json::to_string_pretty(&event_to_json(&ev)).unwrap_or_default()
+                                serde_json::to_string_pretty(&out).unwrap_or_default()
                             );
-                        } else {
+                        } else if updated_tasks.is_empty() {
                             println!(
                                 "検証済みにしました: {} {} (state=verified)",
                                 ev.thread_id, ev.title
+                            );
+                        } else {
+                            println!(
+                                "検証済みにしました: {} {} (state=verified, linkedTasks={})",
+                                ev.thread_id,
+                                ev.title,
+                                updated_tasks.join(",")
                             );
                         }
                         0
@@ -612,17 +663,48 @@ pub fn run_inbox(args: &InboxArgs) -> i32 {
                     eprintln!("error: --reason must not be empty");
                     return 1;
                 }
+                let tasks_dir = task_store::resolve_tasks_dir(args.tasks_dir.as_deref());
                 return match dismiss_event(&path, thread_id, reason) {
                     Ok(ev) => {
+                        let updated_tasks = match task_store::record_inbox_event(
+                            &tasks_dir,
+                            thread_id,
+                            "inbox_dismissed",
+                            &ev,
+                            Some(reason.as_str()),
+                            None,
+                        ) {
+                            Ok(ids) => ids,
+                            Err(err) => {
+                                eprintln!("warning: failed to update linked task: {err}");
+                                Vec::new()
+                            }
+                        };
                         if args.json {
+                            let mut out = event_to_json(&ev);
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.insert(
+                                    "updatedTasks".to_string(),
+                                    serde_json::to_value(&updated_tasks)
+                                        .unwrap_or(serde_json::Value::Null),
+                                );
+                            }
                             println!(
                                 "{}",
-                                serde_json::to_string_pretty(&event_to_json(&ev)).unwrap_or_default()
+                                serde_json::to_string_pretty(&out).unwrap_or_default()
                             );
-                        } else {
+                        } else if updated_tasks.is_empty() {
                             println!(
                                 "却下しました: {} {} (reason={})",
                                 ev.thread_id, ev.title, reason
+                            );
+                        } else {
+                            println!(
+                                "却下しました: {} {} (reason={}, linkedTasks={})",
+                                ev.thread_id,
+                                ev.title,
+                                reason,
+                                updated_tasks.join(",")
                             );
                         }
                         0
