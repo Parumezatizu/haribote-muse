@@ -45,6 +45,7 @@
 
 - **スレッド完了 watcher**: Rust バイナリ `muse-ops thread-watch`（Hermes cron からは `scripts/muse-ops-thread-watch.sh` 経由）を定期実行（既定: `every 1m`, `--repeat 1440`, no-agent）。`completed` / `failed` / `cancelled` / `interrupted` / `rolled_back` で終了通知を 1 回出し、`JOB_ID` 指定時は自分のジョブを pause する。`plugins/t3-thread-watch/` を有効化すると、`t3_thread_launch` / `t3_thread_send` の直後に `muse-ops thread-watch-ensure` が自動実行される。
 - **サービス死活監視**: `muse-ops service-watch`（Hermes cron からは `scripts/muse-ops-service-watch.sh` 経由）。`T3_SERVICE_NAME`（既定 `t3code.service`）の `systemctl --user is-active` と `T3_HEALTH_URL`（既定 `http://127.0.0.1:3773/`）を確認し、ダウン/復旧時のみ通知。
+- **T3 エラー監視**: `muse-ops error-watch`（Hermes cron からは `scripts/muse-ops-error-watch.sh` 経由）。T3 state DB の `error` / `terminal_failure` 項目からメッセージを抽出し、`--thread-id` ごとの 503 / Service Unavailable 等の新規一致だけを stdout に出力する（該当なしは無出力 exit 0、状態ファイルで重複抑止）。`thread-watch` の完了イベント/plugin wake とは独立して並行運用する。
 - **Discord プロフィール同期**: `muse-ops discord-profile` が最新のアクティブセッション情報と任意の usage API をもとに Bot の application description を冪等更新する。`hooks/discord-profile-sync/` で応答完了・モデル変更時に即時更新し、`scripts/muse-ops-discord-profile-usage.sh` で usage を定期更新する。
 - **注意**: スレッドが `waiting` でも `waitingForInput` / `pendingRequestCount > 0` の場合は承認待ちであり完了ではない。watcher はこの状態では通知しない。
 

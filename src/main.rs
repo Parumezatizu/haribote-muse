@@ -1,4 +1,5 @@
 mod discord_profile;
+mod error_watch;
 mod events;
 mod service_watch;
 mod tailnet_forward;
@@ -47,6 +48,9 @@ enum Commands {
     /// Inspect/verify/dismiss completion inbox events
     #[command(name = "inbox")]
     Inbox(events::InboxArgs),
+    /// Watch T3 Code error/terminal_failure items and report new matching errors
+    #[command(name = "error-watch")]
+    ErrorWatch(error_watch::Args),
 }
 
 #[tokio::main]
@@ -61,6 +65,7 @@ async fn main() -> ExitCode {
         Commands::Todo(args) => todo::run(&args),
         Commands::Event(args) => events::run_event(&args),
         Commands::Inbox(args) => events::run_inbox(&args),
+        Commands::ErrorWatch(args) => error_watch::run(&args),
     };
     ExitCode::from(code as u8)
 }
