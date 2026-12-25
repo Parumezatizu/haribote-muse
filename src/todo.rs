@@ -1410,13 +1410,18 @@ fn build_dashboard(args: &Args) -> Dashboard {
         }
     }
 
-    let events_path = events::resolve_events_path(args.events_file.as_deref());
-    let events = match events::load_events(&events_path) {
-        Ok(events) => events,
-        Err(err) => {
-            warnings.push(err);
-            Vec::new()
+    let events = if crate::features::is_enabled_current("event_inbox") {
+        let events_path = events::resolve_events_path(args.events_file.as_deref());
+        match events::load_events(&events_path) {
+            Ok(events) => events,
+            Err(err) => {
+                warnings.push(err);
+                Vec::new()
+            }
         }
+    } else {
+        // event_inbox feature disabled: skip reading the inbox file.
+        Vec::new()
     };
     let mut inbox_counts = InboxCounts::default();
     for ev in &events {

@@ -2,6 +2,7 @@ mod capacity;
 mod discord_profile;
 mod error_watch;
 mod events;
+mod features;
 mod sanitize_check;
 mod service_watch;
 mod stats;
@@ -24,6 +25,10 @@ use std::process::ExitCode;
     about = "Operational helpers for Haribote Muse"
 )]
 struct Cli {
+    /// Override the features JSON file path (default ~/.config/muse-ops/features.json; env MUSE_OPS_FEATURES_FILE)
+    #[arg(long, global = true)]
+    features_file: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -75,27 +80,110 @@ enum Commands {
     /// Aggregate events/task_store/T3 run telemetry (completion, 503/429, dismiss, duration)
     #[command(name = "stats")]
     Stats(stats::Args),
+    /// Inspect and toggle optional features (features.json) and profiles
+    #[command(name = "features")]
+    Features(features::Args),
+}
+
+fn gate(cli_features_file: Option<&str>, feature_id: &str) -> Result<(), ExitCode> {
+    match features::ensure_enabled(cli_features_file, feature_id) {
+        Ok(()) => Ok(()),
+        Err((code, msg)) => {
+            eprintln!("error: {msg}");
+            Err(ExitCode::from(code as u8))
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let features_file = cli.features_file.clone();
+    let features_file_arg = features_file.as_deref();
+    features::set_cli_features_file(features_file_arg);
+
+    macro_rules! gate_cmd {
+        ($name:expr) => {
+            if let Some(feature_id) = features::feature_for_command($name) {
+                if let Err(code) = gate(features_file_arg, feature_id) {
+                    return code;
+                }
+            }
+        };
+    }
+
     let code = match cli.command {
-        Commands::ThreadWatch(args) => thread_watch::run(&args),
-        Commands::ThreadWatchEnsure(args) => thread_watch_ensure::run(&args),
-        Commands::ThreadWatchGc(args) => thread_watch_gc::run(&args),
-        Commands::ServiceWatch(args) => service_watch::run(&args),
-        Commands::TailnetForward(args) => tailnet_forward::run(&args).await,
-        Commands::DiscordProfile(args) => discord_profile::run(&args),
-        Commands::Todo(args) => todo::run(&args),
-        Commands::Event(args) => events::run_event(&args),
-        Commands::Inbox(args) => events::run_inbox(&args),
-        Commands::Task(args) => task_store::run(&args),
-        Commands::ErrorWatch(args) => error_watch::run(&args),
-        Commands::SanitizeCheck(args) => sanitize_check::run(&args),
-        Commands::VerifyThread(args) => verify_thread::run(&args),
-        Commands::Capacity(args) => capacity::run(&args),
-        Commands::Stats(args) => stats::run(&args),
+        Commands::ThreadWatch(args) => {
+            gate_cmd!("thread-watch");
+            thread_watch::run(&args)
+        }
+        Commands::ThreadWatchEnsure(args) => {
+            gate_cmd!("thread-watch-ensure");
+            thread_watch_ensure::run(&args)
+        }
+        Commands::ThreadWatchGc(args) => {
+            gate_cmd!("thread-watch-gc");
+            thread_watch_gc::run(&args)
+        }
+        Commands::ServiceWatch(args) => {
+            gate_cmd!("service-watch");
+            service_watch::run(&args)
+        }
+        Commands::TailnetForward(args) => {
+            gate_cmd!("tailnet-forward");
+            tailnet_forward::run(&args).await
+        }
+        Commands::DiscordProfile(args) => {
+            gate_cmd!("discord-profile");
+            discord_profile::run(&args)
+        }
+        Commands::Todo(args) => {
+            gate_cmd!("todo");
+            todo::run(&args)
+        }
+        Commands::Event(args) => {
+            gate_cmd!("event");
+            events::run_event(&args)
+        }
+        Commands::Inbox(args) => {
+            gate_cmd!("inbox");
+            events::run_inbox(&args)
+        }
+        Commands::Task(args) => {
+            gate_cmd!("task");
+            task_store::run(&args)
+        }
+        Commands::ErrorWatch(args) => {
+            gate_cmd!("error-watch");
+            if args.to_inbox {
+                if let Err(code) = gate(features_file_arg, "event_inbox") {
+                    return code;
+                }
+            }
+            error_watch::run(&args)
+        }
+        Commands::SanitizeCheck(args) => {
+            gate_cmd!("sanitize-check");
+            sanitize_check::run(&args)
+        }
+        Commands::VerifyThread(args) => {
+            gate_cmd!("verify-thread");
+            if args.record {
+                if let Err(code) = gate(features_file_arg, "task_store") {
+                    return code;
+                }
+            }
+            verify_thread::run(&args)
+        }
+        Commands::Capacity(args) => {
+            gate_cmd!("capacity");
+            capacity::run(&args)
+        }
+        Commands::Stats(args) => {
+            gate_cmd!("stats");
+            stats::run(&args)
+        }
+        Commands::Features(args) => features::run(&args),
     };
     ExitCode::from(code as u8)
 }

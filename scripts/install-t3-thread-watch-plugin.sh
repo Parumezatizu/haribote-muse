@@ -50,8 +50,12 @@ plugins:
         discord_user_id: "<DISCORD_USER_ID>"
         poll_seconds: 5
 2) Install the built binary: install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
-3) Restart the gateway: hermes gateway restart
-4) Rollback: scripts/install-t3-thread-watch-plugin.sh rollback <backup-dir>
+3) Optional feature selection (the plugin respects thread_watch_auto, inbox_wake and todo):
+   muse-ops features list
+   muse-ops features apply-profile core   # or minimal | full
+   # or set settings.features_file to use a non-default features.json
+4) Restart the gateway: hermes gateway restart
+5) Rollback: scripts/install-t3-thread-watch-plugin.sh rollback <backup-dir>
 EOF
     ;;
   rollback)

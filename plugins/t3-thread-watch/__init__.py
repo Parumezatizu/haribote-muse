@@ -10,6 +10,15 @@
    unset, the poller logs an explicit warning and skips injection safely.
 3. Discord ``/todo`` command: supports ``/todo``, ``/todo all``, ``/todo <project>``,
    ``/todo project:<name>``, ``/todo <project> all``, and ``/todo show <task-id>`` within 1900 chars.
+
+Feature toggles (``~/.config/muse-ops/features.json`` or ``MUSE_OPS_FEATURES_FILE`` / plugin
+setting ``features_file``) disable each piece independently:
+
+- ``thread_watch_auto`` (depends on ``thread_watch``): ``post_tool_call`` auto-watcher registration.
+- ``inbox_wake`` (depends on ``event_inbox``): background inbox poller and Discord DM wake injection.
+- ``todo`` (depends on ``task_store``): Discord ``/todo`` command.
+
+When the file is missing or unreadable all features remain enabled for backward compatibility.
 """
 
 from __future__ import annotations
@@ -40,6 +49,52 @@ DEFAULT_POLL_SECONDS = 5.0
 MIN_POLL_SECONDS = 0.05
 DISCORD_MAX_CHARS = 1900
 
+# Keep in sync with src/features.rs. All defaults are enabled for backward compatibility.
+FEATURE_DEFAULTS: dict[str, bool] = {
+    "task_store": True,
+    "todo": True,
+    "event_inbox": True,
+    "thread_watch": True,
+    "thread_watch_auto": True,
+    "thread_watch_gc": True,
+    "inbox_wake": True,
+    "error_watch": True,
+    "service_watch": True,
+    "verify_thread": True,
+    "capacity": True,
+    "stats": True,
+    "discord_profile": True,
+    "tailnet_forward": True,
+    "sanitize_check": True,
+}
+FEATURE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
+    "todo": ("task_store",),
+    "thread_watch": ("event_inbox",),
+    "thread_watch_auto": ("thread_watch",),
+    "thread_watch_gc": ("thread_watch",),
+    "inbox_wake": ("event_inbox",),
+}
+PROFILE_FEATURES: dict[str, set[str]] = {
+    "minimal": {"sanitize_check", "task_store"},
+    "core": {
+        "sanitize_check",
+        "task_store",
+        "todo",
+        "event_inbox",
+        "thread_watch",
+        "thread_watch_auto",
+        "thread_watch_gc",
+        "inbox_wake",
+        "error_watch",
+        "service_watch",
+        "verify_thread",
+        "capacity",
+        "stats",
+    },
+    "full": set(FEATURE_DEFAULTS),
+}
+DEFAULT_FEATURES_FILE = "~/.config/muse-ops/features.json"
+
 _WORKERS: dict[int, "InboxWakeWorker"] = {}
 _WORKERS_LOCK = threading.Lock()
 
@@ -64,6 +119,59 @@ def _run_muse_ops(args: list[str], timeout: float = 15.0) -> Any:
         timeout=timeout,
         check=False,
     )
+
+
+def _features_file_path(ctx: Any = None) -> Path:
+    raw = os.environ.get("MUSE_OPS_FEATURES_FILE", "").strip()
+    if not raw and ctx is not None:
+        raw = str(_setting(ctx, "features_file", "", "MUSE_OPS_FEATURES_FILE") or "").strip()
+    if raw:
+        return Path(os.path.expanduser(raw))
+    return Path(os.path.expanduser(DEFAULT_FEATURES_FILE))
+
+
+def _load_feature_flags(ctx: Any = None) -> dict[str, bool]:
+    flags = dict(FEATURE_DEFAULTS)
+    path = _features_file_path(ctx)
+    data: Any = None
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as err:
+            logger.warning(
+                "t3-thread-watch: failed to read features file %s: %s; assuming all features enabled",
+                path,
+                err,
+            )
+            return flags
+    if isinstance(data, dict):
+        profile = str(data.get("profile") or "").strip()
+        features_obj = data.get("features")
+        if profile in PROFILE_FEATURES and (
+            not isinstance(features_obj, dict) or not features_obj
+        ):
+            allowed = PROFILE_FEATURES[profile]
+            for fid in FEATURE_DEFAULTS:
+                flags[fid] = fid in allowed
+        if isinstance(features_obj, dict):
+            for fid in FEATURE_DEFAULTS:
+                if fid in features_obj:
+                    flags[fid] = bool(features_obj[fid])
+    return flags
+
+
+def _effective_feature_enabled(flags: dict[str, bool], feature_id: str) -> bool:
+    if not flags.get(feature_id, False):
+        return False
+    for dep in FEATURE_DEPENDENCIES.get(feature_id, ()):
+        if not _effective_feature_enabled(flags, dep):
+            return False
+    return True
+
+
+def _feature_enabled(ctx: Any, feature_id: str) -> bool:
+    flags = _load_feature_flags(ctx)
+    return _effective_feature_enabled(flags, feature_id)
 
 
 def _parse_json_maybe(raw: Any) -> Any:
@@ -331,8 +439,12 @@ def _todo_command(
     raw_args: str = "",
     *,
     runner: Optional[Callable[[list[str]], Any]] = None,
+    feature_ctx: Any = None,
 ) -> str:
     """Discord ``/todo``: compact live dashboard or task detail from ``muse-ops``."""
+    if not _feature_enabled(feature_ctx, "todo"):
+        return "⚠️ `/todo` は機能設定で無効化されています（有効化: `muse-ops features enable todo`）。"
+
     def run_cli(cli_args: list[str], timeout: float = 20.0) -> Any:
         if runner is not None:
             return runner(cli_args)
@@ -454,8 +566,11 @@ def _on_post_tool_call(
     args: Any = None,
     result: Any = None,
     status: str = "ok",
+    feature_ctx: Any = None,
     **_kwargs: Any,
 ) -> None:
+    if not _feature_enabled(feature_ctx, "thread_watch_auto"):
+        return
     if tool_name not in _TARGET_TOOLS:
         return
     if status and status != "ok":
@@ -653,6 +768,8 @@ class InboxWakeWorker:
 
     def poll_once(self) -> dict[str, list[str]]:
         stats: dict[str, list[str]] = {"injected": [], "failed": []}
+        if not _feature_enabled(self.ctx, "inbox_wake"):
+            return stats
         origin = self._origin()
         if origin is None:
             missing: list[str] = []
@@ -739,24 +856,39 @@ def _ensure_worker_task(ctx: Any) -> InboxWakeWorker:
 
 
 def register(ctx: Any) -> None:
-    ctx.register_hook("post_tool_call", _on_post_tool_call)
+    auto_watch_enabled = _feature_enabled(ctx, "thread_watch_auto")
+    todo_enabled = _feature_enabled(ctx, "todo")
+    inbox_wake_enabled = _feature_enabled(ctx, "inbox_wake")
+
+    if auto_watch_enabled:
+        def _post_tool_call_hook(**kwargs: Any) -> None:
+            if not _feature_enabled(ctx, "thread_watch_auto"):
+                return
+            _on_post_tool_call(feature_ctx=ctx, **kwargs)
+
+        ctx.register_hook("post_tool_call", _post_tool_call_hook)
+
     register_command = getattr(ctx, "register_command", None)
-    if callable(register_command):
+    if todo_enabled and callable(register_command):
+        def _todo_callback(raw_args: str = "") -> str:
+            return _todo_command(raw_args, feature_ctx=ctx)
+
         try:
             register_command(
                 "todo",
-                _todo_command,
+                _todo_callback,
                 description="Museの抱えているタスク一覧を表示（引数: all / <project> / show <id>）",
                 busy_policy="dispatch",
             )
         except Exception as err:
             logger.warning("t3-thread-watch: failed to register /todo command: %s", err)
 
-    async def _on_pre_gateway_dispatch(**_kwargs: Any) -> None:
-        _ensure_worker_task(ctx)
-        return None
+    if inbox_wake_enabled:
+        async def _on_pre_gateway_dispatch(**_kwargs: Any) -> None:
+            _ensure_worker_task(ctx)
+            return None
 
-    ctx.register_hook("pre_gateway_dispatch", _on_pre_gateway_dispatch)
+        ctx.register_hook("pre_gateway_dispatch", _on_pre_gateway_dispatch)
 
     def _cleanup() -> None:
         with _WORKERS_LOCK:
@@ -771,7 +903,14 @@ def register(ctx: Any) -> None:
         except Exception:
             pass
 
-    _ensure_worker_task(ctx)
+    if inbox_wake_enabled:
+        _ensure_worker_task(ctx)
+    logger.info(
+        "t3-thread-watch: registered (thread_watch_auto=%s, todo=%s, inbox_wake=%s)",
+        auto_watch_enabled,
+        todo_enabled,
+        inbox_wake_enabled,
+    )
 
 
 def _reset_workers_for_tests() -> None:

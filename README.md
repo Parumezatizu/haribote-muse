@@ -18,25 +18,94 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 - **入口**: Discord DM → Hermes Gateway（受付・即答・タスク振り分け・承認仲介）
 - **実行**: T3 Code threads（リポジトリ作業） / Hermes `delegate_task`（非開発タスク）
 - **記憶（任意）**: `babelea-memory-consolidator` 等の外部長期記憶デーモン（Tier 1 SSOT / Tier 2 episodes / Tier 3 thread history）。エージェント固有の対話設定は Hermes 内蔵メモリに分離
-- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `service-watch` / `error-watch` / `tailnet-forward` / `discord-profile` / `task` / `todo` / `event` / `inbox`）
+- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `thread-watch-gc` / `service-watch` / `error-watch` / `tailnet-forward` / `discord-profile` / `task` / `todo` / `event` / `inbox` / `verify-thread` / `capacity` / `stats` / `sanitize-check` / `features`）
+- **機能選択（Features）**: 実装済み全機能を `muse-ops features` と `~/.config/muse-ops/features.json` で取捨選択できる（既定は全機能有効）。詳細は [`docs/FEATURES.md`](docs/FEATURES.md)
 - **外部公開なし**: daemon は loopback、遠隔アクセスは Tailscale 等の閉域網限定（詳細は `docs/architecture.md`）
+
+## 機能選択（Features）・プロファイル・クイックスタート
+
+このリポジトリの全機能は既定で有効ですが、`muse-ops features` で必要なものだけを有効化できます。全機能の目的・対応コマンド/フック・依存・既定値・無効化時の挙動は [`docs/FEATURES.md`](docs/FEATURES.md)、公開前の確認項目は [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md)、設定例は [`config/features.example.json`](config/features.example.json) を参照してください。
+
+### クイックスタート
+
+```bash
+cargo build --release
+install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
+
+# 設定なし = 全機能有効（従来どおり）。必要に応じてプロファイルを適用する
+muse-ops features list                    # 機能一覧（--json で機械可読）
+muse-ops features apply-profile minimal   # minimal | core | full
+muse-ops features enable thread_watch     # 個別トグル（冪等、依存は自動有効化）
+muse-ops features disable discord_profile # 依存機能が有効な間は拒否される
+muse-ops features status                  # 現在の有効/無効サマリ
+muse-ops features is-enabled capacity     # exit 0=enabled / 1=disabled / 2=unknown
+```
+
+### プロファイル
+
+| プロファイル | 含まれる機能 | 用途 |
+|---|---|---|
+| `minimal` | `sanitize_check`, `task_store` | 公開前検査とタスク保存だけの最小構成 |
+| `core` | `minimal` + `todo`, `event_inbox`, `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch`, `verify_thread`, `capacity`, `stats` | T3 監視・受信箱・plugin wake までの標準構成（Discord profile / tailnet forward なし） |
+| `full` | 全 15 機能 | 全機能を有効化（設定ファイルなしの既定と同じ） |
+
+### 公開機能一覧（概要）
+
+| カテゴリ | 機能 ID | 主な入口 |
+|---|---|---|
+| core | `task_store`, `todo`, `event_inbox` | `muse-ops task` / `todo` / `event`・`inbox`、Discord `/todo` |
+| watcher | `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch` | `thread-watch*` / `error-watch` / `service-watch`、plugin フック、cron ラッパー |
+| verification | `verify_thread`, `sanitize_check` | `verify-thread` / `sanitize-check` |
+| operations | `capacity`, `stats` | `capacity` / `stats` |
+| integration | `discord_profile`, `tailnet_forward` | `discord-profile` + hook、`tailnet-forward` + systemd 例 |
+
+### 無効化時の挙動
+
+- 無効な機能の CLI を直接実行すると、理由と有効化コマンドを stderr に出して **exit 3** で終了します（`muse-ops features` 自体は常に利用可能）。
+- 自動処理はスキップします: cron ラッパー `scripts/muse-ops-*.sh` は無出力・exit 0、Hermes plugin は無効なフック/コマンド（`post_tool_call`、背景 inbox wake、`/todo`）を登録せず実行時も skip、`hooks/discord-profile-sync` は `discord_profile` 無効時に起動しません。
+- 依存関係は `features enable` で自動有効化、`features disable` では依存先が有効な間はエラーになります。
+- 設定パスは `--features-file <path>` > 環境変数 `MUSE_OPS_FEATURES_FILE` > `~/.config/muse-ops/features.json` の順で解決します（plugin は settings の `features_file` も参照）。
+
+### 選んだ機能だけ入れる導入手順の例
+
+```bash
+# 例: minimal から始めて、T3 監視と /todo だけ足す
+muse-ops features apply-profile minimal
+muse-ops features enable thread_watch
+muse-ops features enable todo          # task_store は既に有効
+muse-ops features list
+
+# plugin は thread_watch_auto / inbox_wake / todo を使う場合のみ配置
+scripts/install-t3-thread-watch-plugin.sh install
+# discord_profile を使う場合のみ hook とラッパーを配置
+#   cp -a hooks/discord-profile-sync ~/.hermes/hooks/
+#   cp scripts/muse-ops-discord-profile*.sh ~/.hermes/scripts/
+# tailnet_forward を使う場合のみ systemd unit を配置
+#   cp systemd/t3-tailnet-forward.service.example ~/.config/systemd/user/t3-tailnet-forward.service
+# cron ラッパーは使う機能のものだけ ~/.hermes/scripts/ へ配置
+```
 
 ## ディレクトリ
 
 ```
 Cargo.toml / Cargo.lock              Rust crate（バイナリ名 muse-ops）
-src/                                 Rust 実装
-tests/                               結合テスト（cli.rs / discord_profile.rs / todo.rs / task_store.rs / error_watch.rs）
-scripts/muse-ops-thread-watch.sh     Hermes cron 用の薄いラッパー
-scripts/muse-ops-service-watch.sh    Hermes cron 用の薄いラッパー
-scripts/muse-ops-error-watch.sh      Hermes cron 用の薄いラッパー
-scripts/muse-ops-discord-profile.sh        Hermes cron 用の薄いラッパー
-scripts/muse-ops-discord-profile-usage.sh  1分毎 usage 更新用の薄いラッパー
-hooks/discord-profile-sync/                Hermes Gateway Event Hook（ctx/model 即時同期）
-plugins/t3-thread-watch/                   Hermes Plugin（watcher自動登録 + 完了inboxからDiscord DMへwake注入）
+src/                                 Rust 実装（機能カタログ/トグルは src/features.rs）
+tests/                               結合テスト（cli.rs / features.rs / discord_profile.rs / todo.rs / task_store.rs / error_watch.rs 他）
+tests/plugin/                        plugin / hook の Python 単体テスト
+scripts/muse-ops-thread-watch.sh     Hermes cron 用の薄いラッパー（features 尊重）
+scripts/muse-ops-service-watch.sh    Hermes cron 用の薄いラッパー（features 尊重）
+scripts/muse-ops-error-watch.sh      Hermes cron 用の薄いラッパー（features 尊重）
+scripts/muse-ops-discord-profile.sh        Hermes cron 用の薄いラッパー（features 尊重）
+scripts/muse-ops-discord-profile-usage.sh  1分毎 usage 更新用の薄いラッパー（features 尊重）
+scripts/install-t3-thread-watch-plugin.sh  plugin の安全な install / rollback ヘルパー
+hooks/discord-profile-sync/                Hermes Gateway Event Hook（ctx/model 即時同期、features 尊重）
+plugins/t3-thread-watch/                   Hermes Plugin（watcher自動登録 + 受信箱wake + /todo、features 尊重）
 systemd/*.service.example                  systemd user unit テンプレート
 config/.env.example                        環境変数の名前だけのサンプル
+config/features.example.json               機能設定サンプル
 docs/architecture.md                       全体アーキテクチャ
+docs/FEATURES.md                           全機能カタログ・プロファイル・トグル仕様
+docs/RELEASE_CHECKLIST.md                  公開機能チェックリストと検証手順
 skills/                                    Hermes 用スキル
 ```
 
@@ -57,10 +126,10 @@ install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
 
 全サブコマンドで共通して以下の優先順位で設定を解決します（上位が優先）:
 
-1. **CLI 引数**（例: `--health-url`, `--state-dir`, `--hermes-home`）
-2. **プロセス環境変数**（例: `T3_HEALTH_URL`, `STATE_DIR`, `HERMES_HOME`）
+1. **CLI 引数**（例: `--health-url`, `--state-dir`, `--hermes-home`, `--features-file`）
+2. **プロセス環境変数**（例: `T3_HEALTH_URL`, `STATE_DIR`, `HERMES_HOME`, `MUSE_OPS_FEATURES_FILE`）
 3. **`$HERMES_ENV_PATH`（既定 `$HERMES_HOME/.env`）** — `discord-profile` のシークレット（`DISCORD_BOT_TOKEN`, `OPENCODE_GO_API_KEY`）のみフォールバック参照
-4. **組み込み既定値**（パス系は `HERMES_HOME` の値を基準に展開）
+4. **組み込み既定値**（パス系は `HERMES_HOME` の値を基準に展開。機能設定は `~/.config/muse-ops/features.json`、無ければ全機能有効）
 
 各サブコマンドの CLI 引数は `muse-ops <subcommand> --help` で確認できます。
 
@@ -629,6 +698,7 @@ hermes gateway restart
 - 各種トークン・API キー（`.env` 実値、T3 Code 認証データ）
 - ホスト固有設定（`config.yaml`、Tailscale IP、ホスト名、Discord ユーザー ID）
 - セッション履歴・キャッシュ・長期記憶ストア・個人メモリ（`MEMORY.md` / `USER.md`）
+- `~/.config/muse-ops/features.json` などのローカル機能設定（秘匿値は書かず、ID 類は plugin settings / 環境変数で指定）
 
 ## ライセンス
 

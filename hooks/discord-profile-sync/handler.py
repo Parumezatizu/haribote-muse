@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -18,6 +19,40 @@ from typing import Any
 
 _WATCHER_STARTED = False
 _POLL_INTERVAL_SECS = float(os.environ.get("DISCORD_PROFILE_WATCH_INTERVAL", "3.0"))
+_DEFAULT_FEATURES_FILE = "~/.config/muse-ops/features.json"
+
+
+def _feature_enabled(feature_id: str) -> bool:
+    """Read the muse-ops features file; missing/unreadable means enabled (backward compatible)."""
+    raw_path = os.environ.get("MUSE_OPS_FEATURES_FILE", "").strip() or _DEFAULT_FEATURES_FILE
+    path = Path(os.path.expanduser(raw_path))
+    flags = {feature_id: True}
+    if not path.exists():
+        return True
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return True
+    if not isinstance(data, dict):
+        return True
+    profile = str(data.get("profile") or "").strip()
+    features_obj = data.get("features")
+    if not isinstance(features_obj, dict) or not features_obj:
+        profiles = {
+            "minimal": {"sanitize_check", "task_store"},
+            "core": {
+                "sanitize_check", "task_store", "todo", "event_inbox", "thread_watch",
+                "thread_watch_auto", "thread_watch_gc", "inbox_wake", "error_watch",
+                "service_watch", "verify_thread", "capacity", "stats",
+            },
+        }
+        if profile == "full":
+            flags[feature_id] = True
+        elif profile in profiles:
+            flags[feature_id] = feature_id in profiles[profile]
+    if isinstance(features_obj, dict) and feature_id in features_obj:
+        flags[feature_id] = bool(features_obj[feature_id])
+    return flags[feature_id]
 
 
 def _resolve_muse_ops() -> str:
@@ -36,6 +71,8 @@ def _hermes_home() -> Path:
 
 
 def _spawn_refresh(mode: str) -> None:
+    if not _feature_enabled("discord_profile"):
+        return
     bin_path = _resolve_muse_ops()
     try:
         subprocess.Popen(
@@ -95,6 +132,8 @@ def _ensure_watcher() -> None:
 
 
 async def handle(event_type: str, context: dict[str, Any]) -> None:
+    if not _feature_enabled("discord_profile"):
+        return
     _ensure_watcher()
 
     if event_type == "gateway:startup":

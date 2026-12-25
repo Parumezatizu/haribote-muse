@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "profile": "full",
+  "features": {
+    "task_store": true,
+    "todo": true,
+    "event_inbox": true,
+    "thread_watch": true,
+    "thread_watch_auto": true,
+    "thread_watch_gc": true,
+    "inbox_wake": true,
+    "error_watch": true,
+    "service_watch": true,
+    "verify_thread": true,
+    "capacity": true,
+    "stats": true,
+    "discord_profile": true,
+    "tailnet_forward": true,
+    "sanitize_check": true
+  }
+}

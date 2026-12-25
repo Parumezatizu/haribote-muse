@@ -2,9 +2,11 @@ import asyncio
 import importlib.util
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 PLUGIN_PATH = Path(__file__).resolve().parents[2] / "plugins" / "t3-thread-watch" / "__init__.py"
 
@@ -121,10 +123,22 @@ class InboxWakeWorkerTests(unittest.TestCase):
         self.mod._reset_workers_for_tests()
         self._saved_env = {
             k: os.environ.pop(k, None)
-            for k in ("T3_WAKE_DISCORD_CHAT_ID", "T3_WAKE_DISCORD_USER_ID", "T3_WAKE_POLL_SECONDS")
+            for k in (
+                "T3_WAKE_DISCORD_CHAT_ID",
+                "T3_WAKE_DISCORD_USER_ID",
+                "T3_WAKE_POLL_SECONDS",
+                "MUSE_OPS_FEATURES_FILE",
+            )
         }
+        self._tmp = tempfile.TemporaryDirectory()
+        self._saved_env["MUSE_OPS_FEATURES_FILE"] = None
+        os.environ["MUSE_OPS_FEATURES_FILE"] = str(
+            Path(self._tmp.name) / "missing-features.json"
+        )
 
     def tearDown(self):
+        self.mod._reset_workers_for_tests()
+        self._tmp.cleanup()
         for k, val in self._saved_env.items():
             if val is None:
                 os.environ.pop(k, None)
@@ -426,6 +440,203 @@ class InboxWakeWorkerTests(unittest.TestCase):
                 self.mod._reset_workers_for_tests()
 
         asyncio.run(scenario())
+
+
+class FeatureToggleTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_plugin()
+        self.mod._reset_workers_for_tests()
+        self._saved = {
+            k: os.environ.get(k)
+            for k in (
+                "MUSE_OPS_FEATURES_FILE",
+                "T3_WAKE_DISCORD_CHAT_ID",
+                "T3_WAKE_DISCORD_USER_ID",
+            )
+        }
+        self._tmp = tempfile.TemporaryDirectory()
+        self.features_file = Path(self._tmp.name) / "features.json"
+        os.environ["MUSE_OPS_FEATURES_FILE"] = str(self.features_file)
+        os.environ["T3_WAKE_DISCORD_CHAT_ID"] = "chat-placeholder-1"
+        os.environ["T3_WAKE_DISCORD_USER_ID"] = "user-placeholder-1"
+
+    def tearDown(self):
+        self.mod._reset_workers_for_tests()
+        self._tmp.cleanup()
+        for k, val in self._saved.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
+    def write_features(self, features=None, profile=None):
+        payload = {"version": 1}
+        if profile is not None:
+            payload["profile"] = profile
+        if features is not None:
+            payload["features"] = features
+        self.features_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_disabled_features_do_not_register_hooks_commands_or_worker(self):
+        self.write_features(
+            {"thread_watch_auto": False, "inbox_wake": False, "todo": False}
+        )
+        ctx = FakeCtx()
+        self.mod.register(ctx)
+        self.assertNotIn("post_tool_call", ctx.hooks)
+        self.assertNotIn("pre_gateway_dispatch", ctx.hooks)
+        self.assertNotIn("todo", ctx.commands)
+        self.assertNotIn(id(ctx), self.mod._WORKERS)
+        self.assertEqual(len(ctx.unloaded), 1)
+
+        runner = FakeRunner([])
+        out = self.mod._todo_command("", runner=runner)
+        self.assertIn("無効化", out)
+        self.assertEqual(runner.commands, [])
+
+        with mock.patch.object(self.mod.subprocess, "Popen") as popen:
+            self.mod._on_post_tool_call(
+                tool_name=self.mod._LAUNCH_TOOL,
+                args={"threadId": "thread-1"},
+                result={"threadId": "thread-1"},
+                status="ok",
+            )
+            popen.assert_not_called()
+
+    def test_todo_disabled_keeps_auto_watch_and_inbox_wake_registered(self):
+        self.write_features({"todo": False})
+        ctx = FakeCtx()
+        self.mod.register(ctx)
+        self.assertIn("post_tool_call", ctx.hooks)
+        self.assertIn("pre_gateway_dispatch", ctx.hooks)
+        self.assertNotIn("todo", ctx.commands)
+        self.assertIn(id(ctx), self.mod._WORKERS)
+
+    def test_inbox_wake_disabled_skips_registration_and_polling(self):
+        self.write_features({"inbox_wake": False})
+        ctx = FakeCtx()
+        self.mod.register(ctx)
+        self.assertIn("post_tool_call", ctx.hooks)
+        self.assertIn("todo", ctx.commands)
+        self.assertNotIn("pre_gateway_dispatch", ctx.hooks)
+        self.assertNotIn(id(ctx), self.mod._WORKERS)
+
+        worker = self.mod.InboxWakeWorker(ctx, runner=FakeRunner([event("evt_x")]))
+        stats = worker.poll_once()
+        self.assertEqual(stats, {"injected": [], "failed": []})
+        self.assertEqual(ctx.injected, [])
+        self.assertEqual(worker._runner.commands, [])
+
+    def test_runtime_feature_change_skips_poll_and_todo_without_cli_calls(self):
+        ctx = FakeCtx()
+        runner = FakeRunner([event("evt_runtime")])
+        worker = self.mod.InboxWakeWorker(ctx, runner=runner)
+        self.write_features({"inbox_wake": False, "todo": False})
+        self.assertEqual(worker.poll_once(), {"injected": [], "failed": []})
+        self.assertEqual(runner.commands, [])
+        out = self.mod._todo_command("", runner=runner)
+        self.assertIn("無効化", out)
+        self.assertEqual(runner.commands, [])
+
+    def test_thread_watch_auto_runtime_toggle_controls_spawn(self):
+        self.write_features({"thread_watch_auto": False})
+        with mock.patch.object(self.mod.subprocess, "Popen") as popen:
+            self.mod._on_post_tool_call(
+                tool_name=self.mod._LAUNCH_TOOL,
+                args={"threadId": "thread-1"},
+                result={"threadId": "thread-1"},
+                status="ok",
+            )
+            popen.assert_not_called()
+
+        self.write_features({"thread_watch_auto": True})
+        with mock.patch.object(self.mod.subprocess, "Popen") as popen:
+            self.mod._on_post_tool_call(
+                tool_name=self.mod._LAUNCH_TOOL,
+                args={"threadId": "thread-1", "title": "demo"},
+                result={"threadId": "thread-1"},
+                status="ok",
+            )
+            popen.assert_called_once()
+            cmd = popen.call_args[0][0]
+            self.assertIn("thread-watch-ensure", cmd)
+            self.assertIn("thread-1", cmd)
+            self.assertIn("--rearm", cmd)
+
+    def test_disabling_thread_watch_also_blocks_dependent_auto_watch(self):
+        self.write_features({"thread_watch": False, "thread_watch_auto": True})
+        ctx = FakeCtx()
+        self.mod.register(ctx)
+        self.assertNotIn("post_tool_call", ctx.hooks)
+        self.assertFalse(self.mod._feature_enabled(ctx, "thread_watch_auto"))
+        self.assertFalse(self.mod._feature_enabled(ctx, "thread_watch"))
+
+    def test_minimal_profile_disables_all_plugin_features(self):
+        self.write_features(profile="minimal")
+        ctx = FakeCtx()
+        self.mod.register(ctx)
+        self.assertEqual(ctx.hooks, {})
+        self.assertEqual(ctx.commands, {})
+        self.assertNotIn(id(ctx), self.mod._WORKERS)
+
+    def test_malformed_features_file_falls_back_to_all_enabled_with_warning(self):
+        self.features_file.write_text("{broken", encoding="utf-8")
+        ctx = FakeCtx()
+        with self.assertLogs(self.mod.logger, level="WARNING") as logs:
+            flags = self.mod._load_feature_flags(ctx)
+        self.assertTrue(all(flags.values()))
+        self.assertTrue(any("failed to read features file" in line for line in logs.output))
+        self.mod.register(ctx)
+        self.assertIn("post_tool_call", ctx.hooks)
+        self.assertIn("pre_gateway_dispatch", ctx.hooks)
+        self.assertIn("todo", ctx.commands)
+
+    def test_plugin_setting_features_file_used_when_env_unset_and_env_takes_precedence(self):
+        setting_file = Path(self._tmp.name) / "setting-features.json"
+        setting_file.write_text(
+            json.dumps({"profile": "full", "features": {"todo": False}}), encoding="utf-8"
+        )
+        os.environ.pop("MUSE_OPS_FEATURES_FILE", None)
+        ctx = FakeCtx(config={"features_file": str(setting_file)})
+        self.assertFalse(self.mod._feature_enabled(ctx, "todo"))
+
+        self.write_features({"todo": True})
+        os.environ["MUSE_OPS_FEATURES_FILE"] = str(self.features_file)
+        self.assertTrue(self.mod._feature_enabled(ctx, "todo"))
+
+    def test_registered_callbacks_use_plugin_setting_features_file_when_env_differs(self):
+        setting_file = Path(self._tmp.name) / "setting-features.json"
+        setting_file.write_text(
+            json.dumps(
+                {"profile": "full", "features": {"todo": True, "thread_watch_auto": True}}
+            ),
+            encoding="utf-8",
+        )
+        self.write_features({"todo": False, "thread_watch_auto": False})
+        os.environ.pop("MUSE_OPS_FEATURES_FILE", None)
+        ctx = FakeCtx(config={"features_file": str(setting_file)})
+        self.mod.register(ctx)
+        self.assertIn("todo", ctx.commands)
+        self.assertIn("post_tool_call", ctx.hooks)
+
+        fake = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"items": [], "t3": {}, "inbox": {}}),
+            stderr="",
+        )
+        with mock.patch.object(self.mod, "_run_muse_ops", return_value=fake):
+            out = ctx.commands["todo"]["callback"]("")
+        self.assertNotIn("無効化", out)
+        self.assertIn("Muse TODO", out)
+
+        with mock.patch.object(self.mod.subprocess, "Popen") as popen:
+            ctx.hooks["post_tool_call"][0](
+                tool_name=self.mod._LAUNCH_TOOL,
+                args={"threadId": "thread-1"},
+                result={"threadId": "thread-1"},
+                status="ok",
+            )
+            popen.assert_called_once()
 
 
 if __name__ == "__main__":
