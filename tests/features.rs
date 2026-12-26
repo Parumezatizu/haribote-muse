@@ -87,8 +87,8 @@ fn list_defaults_to_all_enabled_with_complete_catalog_fields() {
     let v = json(&out);
     assert_eq!(v["fileExists"], false);
     assert_eq!(v["profile"], "full");
-    assert_eq!(v["total"], 15);
-    assert_eq!(v["enabledCount"], 15);
+    assert_eq!(v["total"], 16);
+    assert_eq!(v["enabledCount"], 16);
     assert_eq!(v["disabledCount"], 0);
     assert!(v["profiles"]["minimal"].is_array());
     assert!(v["profiles"]["core"].is_array());
@@ -111,6 +111,7 @@ fn list_defaults_to_all_enabled_with_complete_catalog_fields() {
         "stats",
         "discord_profile",
         "tailnet_forward",
+        "inmu_route",
         "sanitize_check",
     ] {
         assert!(ids.contains(&required), "missing feature {required}");
@@ -247,7 +248,7 @@ fn apply_profile_minimal_core_full_and_invalid_profile() {
         vec!["sanitize_check".to_string(), "task_store".to_string()]
     );
     assert_eq!(list["enabledCount"], 2);
-    assert_eq!(list["disabledCount"], 13);
+    assert_eq!(list["disabledCount"], 14);
 
     let core = run(&home, &features_file, &["features", "apply-profile", "core", "--json"]);
     assert!(core.status.success(), "stderr={}", stderr(&core));
@@ -265,7 +266,7 @@ fn apply_profile_minimal_core_full_and_invalid_profile() {
     assert!(full.status.success());
     let list_full = json(&run(&home, &features_file, &["features", "list", "--json"]));
     assert_eq!(list_full["profile"], "full");
-    assert_eq!(enabled_ids(&list_full).len(), 15);
+    assert_eq!(enabled_ids(&list_full).len(), 16);
 
     let bad = run(&home, &features_file, &["features", "apply-profile", "bogus"]);
     assert_eq!(bad.status.code(), Some(2));
@@ -295,7 +296,7 @@ fn disabled_command_exits_3_with_guidance_while_enabled_commands_run() {
     let sv = json(&status);
     assert_eq!(sv["profile"], "minimal");
     assert_eq!(sv["enabledCount"], 2);
-    assert_eq!(sv["disabledCount"], 13);
+    assert_eq!(sv["disabledCount"], 14);
 
     // Enabled feature (sanitize-check) still works under minimal.
     let scan_dir = temp_dir("scan-clean");
@@ -448,6 +449,7 @@ fn cross_feature_flags_require_dependent_feature() {
         "stats",
         "discord_profile",
         "tailnet_forward",
+        "inmu_route",
         "sanitize_check",
     ] {
         features.insert(id.to_string(), serde_json::Value::Bool(true));

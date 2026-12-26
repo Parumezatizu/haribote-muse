@@ -48,6 +48,7 @@
     "stats": true,
     "discord_profile": false,
     "tailnet_forward": false,
+    "inmu_route": true,
     "sanitize_check": true
   }
 }
@@ -109,6 +110,7 @@ muse-ops --features-file /path/to/features.json features list
 | `stats` | 運用テレメトリ集計（完了率・エラー率・滞留・受入進捗） | operations | `muse-ops stats` | なし | 有効 |
 | `discord_profile` | Discord Bot プロフィール同期（ctx/model/usage 分離更新） | integration | `muse-ops discord-profile`, `scripts/muse-ops-discord-profile*.sh`, `hooks/discord-profile-sync` | なし | 有効 |
 | `tailnet_forward` | Tailnet 限定 TCP 中継（loopback へ転送） | integration | `muse-ops tailnet-forward`, `systemd/t3-tailnet-forward.service.example` | なし | 有効 |
+| `inmu_route` | inmu ルーター（Engramer メモリ優先・未ヒット時 llama.cpp フォールバック） | integration | `muse-ops inmu-route` | なし | 有効 |
 | `sanitize_check` | 公開前サニタイズ検査（個人パス・Discord ID・private IP・秘密情報） | verification | `muse-ops sanitize-check` | なし | 有効 |
 
 ### 無効化時の挙動の詳細
@@ -126,6 +128,7 @@ muse-ops --features-file /path/to/features.json features list
 | `service_watch` | `service-watch` が exit 3 | cron ラッパーは exit 0 無出力 |
 | `discord_profile` | `discord-profile` が exit 3 | hook は更新を起動しない。cron ラッパーは exit 0 無出力 |
 | `tailnet_forward` | `tailnet-forward` が exit 3 | systemd unit は別途 `systemctl --user disable --now` で停止する |
+| `inmu_route` | `inmu-route` が exit 3 | — |
 | `verify_thread` / `capacity` / `stats` / `sanitize_check` | 各コマンドが exit 3 | — |
 
 ## プロファイル
@@ -134,12 +137,12 @@ muse-ops --features-file /path/to/features.json features list
 |---|---|---|
 | `minimal` | `sanitize_check`, `task_store` | まず公開前検査とタスク保存だけ使う最小構成。通知・監視・外部連携なし |
 | `core` | `minimal` + `todo`, `event_inbox`, `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch`, `verify_thread`, `capacity`, `stats` | T3 監視・受信箱・plugin wake まで含む標準運用。Discord プロフィール同期と tailnet 中継は含まない |
-| `full` | 全 15 機能 | このリポジトリの全機能を有効化（設定ファイルなしの既定と同じ） |
+| `full` | 全 16 機能 | このリポジトリの全機能を有効化（設定ファイルなしの既定と同じ） |
 
 ```bash
 muse-ops features apply-profile minimal   # => sanitize_check + task_store
-muse-ops features apply-profile core      # => Discord profile / tailnet forward 以外の 13 機能
-muse-ops features apply-profile full      # => 全 15 機能
+muse-ops features apply-profile core      # => Discord profile / tailnet forward / inmu-route 以外の 13 機能
+muse-ops features apply-profile full      # => 全 16 機能
 ```
 
 ## セットアップ例（必要な機能だけ入れる）

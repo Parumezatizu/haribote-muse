@@ -3,6 +3,7 @@ mod discord_profile;
 mod error_watch;
 mod events;
 mod features;
+mod inmu_route;
 mod sanitize_check;
 mod service_watch;
 mod stats;
@@ -83,6 +84,9 @@ enum Commands {
     /// Inspect and toggle optional features (features.json) and profiles
     #[command(name = "features")]
     Features(features::Args),
+    /// Route inmu prompts to Engramer memory or a llama.cpp fallback server
+    #[command(name = "inmu-route")]
+    InmuRoute(inmu_route::Args),
 }
 
 fn gate(cli_features_file: Option<&str>, feature_id: &str) -> Result<(), ExitCode> {
@@ -184,6 +188,10 @@ async fn main() -> ExitCode {
             stats::run(&args)
         }
         Commands::Features(args) => features::run(&args),
+        Commands::InmuRoute(args) => {
+            gate_cmd!("inmu-route");
+            inmu_route::run(&args)
+        }
     };
     ExitCode::from(code as u8)
 }

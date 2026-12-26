@@ -211,6 +211,18 @@ pub const FEATURES: &[FeatureDef] = &[
         notes: "FORWARD_LISTEN_HOSTS は必須。LAN には bind しない。",
     },
     FeatureDef {
+        id: "inmu_route",
+        name: "inmu ルーター (inmu-route)",
+        description: "日本語プロンプトを Engramer メモリ（純Rustトークン化・最長suffix検索・貪欲生成）で解決し、未ヒット時は llama.cpp OpenAI互換 server へフォールバックする。",
+        category: "integration",
+        default_enabled: true,
+        dependencies: &[],
+        commands: &["inmu-route"],
+        hooks: &[],
+        assets: &["src/inmu_route.rs", "docs/INMU_ROUTE.md"],
+        notes: "メモリJSONと tokenizer.json を ~/.local/share/muse-ops/inmu-route/ に置く。無効時は inmu-route が exit 3。",
+    },
+    FeatureDef {
         id: "sanitize_check",
         name: "公開前サニタイズ検査 (sanitize-check)",
         description: "個人ホームパス・Discord snowflake ID・tailnet/private IP・秘密情報の混入を走査する。",
@@ -262,6 +274,7 @@ pub fn profile_features(name: &str) -> Option<&'static [&'static str]> {
         "stats",
         "discord_profile",
         "tailnet_forward",
+        "inmu_route",
         "sanitize_check",
     ];
     match name {
@@ -289,6 +302,7 @@ pub fn feature_for_command(command: &str) -> Option<&'static str> {
         "verify-thread" => Some("verify_thread"),
         "capacity" => Some("capacity"),
         "stats" => Some("stats"),
+        "inmu-route" => Some("inmu_route"),
         _ => None,
     }
 }
@@ -1156,6 +1170,7 @@ mod tests {
             "verify-thread",
             "capacity",
             "stats",
+            "inmu-route",
         ] {
             let feature = feature_for_command(cmd).expect("command mapped");
             assert!(feature_def(feature).is_some(), "{cmd} -> {feature}");
