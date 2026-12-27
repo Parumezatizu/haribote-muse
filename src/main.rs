@@ -4,6 +4,7 @@ mod error_watch;
 mod events;
 mod features;
 mod sanitize_check;
+mod secret_drop;
 mod service_watch;
 mod stats;
 mod tailnet_forward;
@@ -83,6 +84,13 @@ enum Commands {
     /// Inspect and toggle optional features (features.json) and profiles
     #[command(name = "features")]
     Features(features::Args),
+    /// One-time tailnet URL form that saves a login directly into the Hermes Vault
+    ///
+    /// Plain HTTP is acceptable only inside the tailnet, where Tailscale encrypts
+    /// traffic with WireGuard. Never expose this listener to the public internet
+    /// or a LAN. --bind accepts only loopback or Tailscale/tailnet addresses.
+    #[command(name = "secret-drop")]
+    SecretDrop(secret_drop::Args),
 }
 
 fn gate(cli_features_file: Option<&str>, feature_id: &str) -> Result<(), ExitCode> {
@@ -184,6 +192,10 @@ async fn main() -> ExitCode {
             stats::run(&args)
         }
         Commands::Features(args) => features::run(&args),
+        Commands::SecretDrop(args) => {
+            gate_cmd!("secret-drop");
+            secret_drop::run(&args).await
+        }
     };
     ExitCode::from(code as u8)
 }

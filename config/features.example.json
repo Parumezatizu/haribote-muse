@@ -16,6 +16,7 @@
     "stats": true,
     "discord_profile": true,
     "tailnet_forward": true,
+    "secret_drop": true,
     "sanitize_check": true
   }
 }

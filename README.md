@@ -18,7 +18,7 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 - **入口**: Discord DM → Hermes Gateway（受付・即答・タスク振り分け・承認仲介）
 - **実行**: T3 Code threads（リポジトリ作業） / Hermes `delegate_task`（非開発タスク）
 - **記憶（任意）**: `babelea-memory-consolidator` 等の外部長期記憶デーモン（Tier 1 SSOT / Tier 2 episodes / Tier 3 thread history）。エージェント固有の対話設定は Hermes 内蔵メモリに分離
-- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `thread-watch-gc` / `service-watch` / `error-watch` / `tailnet-forward` / `discord-profile` / `task` / `todo` / `event` / `inbox` / `verify-thread` / `capacity` / `stats` / `sanitize-check` / `features`）
+- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `thread-watch-gc` / `service-watch` / `error-watch` / `tailnet-forward` / `secret-drop` / `discord-profile` / `task` / `todo` / `event` / `inbox` / `verify-thread` / `capacity` / `stats` / `sanitize-check` / `features`）
 - **機能選択（Features）**: 実装済み全機能を `muse-ops features` と `~/.config/muse-ops/features.json` で取捨選択できる（既定は全機能有効）。詳細は [`docs/FEATURES.md`](docs/FEATURES.md)
 - **外部公開なし**: daemon は loopback、遠隔アクセスは Tailscale 等の閉域網限定（詳細は `docs/architecture.md`）
 
@@ -47,7 +47,7 @@ muse-ops features is-enabled capacity     # exit 0=enabled / 1=disabled / 2=unkn
 |---|---|---|
 | `minimal` | `sanitize_check`, `task_store` | 公開前検査とタスク保存だけの最小構成 |
 | `core` | `minimal` + `todo`, `event_inbox`, `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch`, `verify_thread`, `capacity`, `stats` | T3 監視・受信箱・plugin wake までの標準構成（Discord profile / tailnet forward なし） |
-| `full` | 全 15 機能 | 全機能を有効化（設定ファイルなしの既定と同じ） |
+| `full` | 全 16 機能 | 全機能を有効化（設定ファイルなしの既定と同じ） |
 
 ### 公開機能一覧（概要）
 
@@ -57,7 +57,7 @@ muse-ops features is-enabled capacity     # exit 0=enabled / 1=disabled / 2=unkn
 | watcher | `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch` | `thread-watch*` / `error-watch` / `service-watch`、plugin フック、cron ラッパー |
 | verification | `verify_thread`, `sanitize_check` | `verify-thread` / `sanitize-check` |
 | operations | `capacity`, `stats` | `capacity` / `stats` |
-| integration | `discord_profile`, `tailnet_forward` | `discord-profile` + hook、`tailnet-forward` + systemd 例 |
+| integration | `discord_profile`, `tailnet_forward`, `secret_drop` | `discord-profile` + hook、`tailnet-forward` + systemd 例、`secret-drop` |
 
 ### 無効化時の挙動
 
@@ -90,7 +90,7 @@ scripts/install-t3-thread-watch-plugin.sh install
 ```
 Cargo.toml / Cargo.lock              Rust crate（バイナリ名 muse-ops）
 src/                                 Rust 実装（機能カタログ/トグルは src/features.rs）
-tests/                               結合テスト（cli.rs / features.rs / discord_profile.rs / todo.rs / task_store.rs / error_watch.rs 他）
+tests/                               結合テスト（cli.rs / features.rs / secret_drop.rs / discord_profile.rs / todo.rs / task_store.rs / error_watch.rs 他）
 tests/plugin/                        plugin / hook の Python 単体テスト
 scripts/muse-ops-thread-watch.sh     Hermes cron 用の薄いラッパー（features 尊重）
 scripts/muse-ops-service-watch.sh    Hermes cron 用の薄いラッパー（features 尊重）
@@ -106,6 +106,7 @@ config/features.example.json               機能設定サンプル
 docs/architecture.md                       全体アーキテクチャ
 docs/FEATURES.md                           全機能カタログ・プロファイル・トグル仕様
 docs/RELEASE_CHECKLIST.md                  公開機能チェックリストと検証手順
+DECISIONS.md                               設計判断の記録（secret-drop の Vault 連携など）
 skills/                                    Hermes 用スキル
 ```
 
@@ -537,6 +538,41 @@ muse-ops service-watch --config ~/.config/muse-ops/services.json --json
 FORWARD_LISTEN_HOSTS=<tailnet-ipv4>,<tailnet-ipv6> \
   muse-ops tailnet-forward
 ```
+
+### `muse-ops secret-drop`（tailnet 限定ワンタイム Vault 投入フォーム）
+
+Discord DM でログイン情報を送らずに、iPhone 等の tailnet 端末で開ける **1 回限りの URL 入力フォーム** から Hermes Vault の `login` アイテムへ直接保存します。提出された ID / パスワードは `muse-ops` プロセス内で暗号化され、stdout / stderr / ログ / URL / 引数 / 環境変数には出ません。成功時に CLI が最後に出力するのは Vault の handle 1 行だけです。
+
+> **セキュリティ前提**: MVP は HTTP（TLS なし）です。**tailnet 内の WireGuard 暗号化を前提** としており、**公開インターネットや LAN に晒さないでください**。`--bind` は loopback（`127.0.0.0/8`, `::1`）または Tailscale/tailnet アドレス（Tailscale CGNAT 帯 `100.64/10`, ULA `fd7a:115c:a1e0::/48`）のみ許可され、それ以外は exit 2 で拒否されます。
+
+```bash
+# PixAI の例（<tailnet-ipv4> はこのホストの Tailscale IPv4 に置き換える）
+muse-ops secret-drop --site https://pixai.art --label PixAI --bind <tailnet-ipv4> --ttl 180
+
+# 出力例（秘密情報以外の起動情報のみ）
+# site: https://pixai.art
+# label: PixAI
+# expires_in: 180s
+# secret-drop url: http://<tailnet-ipv4>:<port>/s/<one-time-token>
+# ...（iPhone で URL を開き ID / パスワードを送信）...
+# vault_xxxxxxxxxxxx
+```
+
+- 起動時に 32 バイト（256 bit）の CSPRNG token を base64url で生成し、`/s/<token>` に埋め込みます。token は 1 回の有効な POST で消費され、TTL 超過・使用済み・不正 token は拒否されます。token 比較は SHA-256 ハッシュの constant-time 比較です。
+- フォームは日本語 UI・外部 CDN / スクリプトなしのインライン HTML。`Cache-Control: no-store`、CSP（`default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; ...`）、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff` を全レスポンスに付与します。
+- Host ヘッダは実際に bind した `host:port` のみ許可。リクエストボディ上限は 64 KiB、ヘッダ上限 16 KiB、接続ごとにタイムアウトあり、リクエスト内容や token はログに残しません。
+- 保存先は `~/.hermes/vault/`（`HERMES_HOME` / `--hermes-home` で変更可）。既存 `agent/vault_store.py` と同じ Fernet 暗号化（`vault.key` + `vault.json.enc`）、同じ origin 正規化、同じ `.vault.lock` flock を使い、既存アイテムを保持したまま `origin` に束縛した `login` アイテムを atomic に追記します。OS keychain に鍵を置く設定の vault では事前に `hermes vault key migrate --to file` が必要です。
+- パスワード・ID は `zeroize` バッファで扱い、平文を一時ファイルへ書きません（atomic write の一時ファイルは暗号文と鍵のみ）。panic 時もペイロードを出力しないフックを設定します。
+- 成功後は終了し、`hermes vault list` / `browser_vault action=list` から見える handle が発行されます。既存の `browser_vault` の fill でそのままログインに使えます。
+
+| 環境変数 | CLI 引数 | 必須/任意 | 既定値 | 説明 |
+|---|---|---|---|---|
+| `HERMES_HOME` | `--hermes-home` | 任意 | `~/.hermes` | Vault の基準ディレクトリ（`<home>/vault`） |
+| — | `--site` | 必須 | なし | Vault アイテムの origin（例: `https://pixai.art`。パスは origin に正規化） |
+| — | `--label` | 任意 | site のホスト | 表示名（Vault の label） |
+| — | `--bind` | 任意 | `127.0.0.1` | listen する loopback / tailnet IP（公開 IP・LAN IP は拒否） |
+| — | `--port` | 任意 | `0` | listen ポート（`0` で空きポート自動選択） |
+| — | `--ttl` | 任意 | `180` | URL の有効秒数（`1..=86400`） |
 
 ### `muse-ops discord-profile`
 

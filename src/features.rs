@@ -211,6 +211,18 @@ pub const FEATURES: &[FeatureDef] = &[
         notes: "FORWARD_LISTEN_HOSTS は必須。LAN には bind しない。",
     },
     FeatureDef {
+        id: "secret_drop",
+        name: "ワンタイムVault投入フォーム (secret-drop)",
+        description: "tailnet 限定の単回URLフォームからログインID/パスワードを入力し、Hermes Vault の login アイテムとして直接保存する。",
+        category: "integration",
+        default_enabled: true,
+        dependencies: &[],
+        commands: &["secret-drop"],
+        hooks: &[],
+        assets: &["src/secret_drop.rs"],
+        notes: "HTTP は tailnet 内の WireGuard 暗号化前提。公開インターネットや LAN に晒さない。--bind は loopback/tailnet のみ許可。",
+    },
+    FeatureDef {
         id: "sanitize_check",
         name: "公開前サニタイズ検査 (sanitize-check)",
         description: "個人ホームパス・Discord snowflake ID・tailnet/private IP・秘密情報の混入を走査する。",
@@ -262,6 +274,7 @@ pub fn profile_features(name: &str) -> Option<&'static [&'static str]> {
         "stats",
         "discord_profile",
         "tailnet_forward",
+        "secret_drop",
         "sanitize_check",
     ];
     match name {
@@ -280,6 +293,7 @@ pub fn feature_for_command(command: &str) -> Option<&'static str> {
         "thread-watch-gc" => Some("thread_watch_gc"),
         "service-watch" => Some("service_watch"),
         "tailnet-forward" => Some("tailnet_forward"),
+        "secret-drop" => Some("secret_drop"),
         "discord-profile" => Some("discord_profile"),
         "todo" => Some("todo"),
         "event" | "inbox" => Some("event_inbox"),

@@ -40,6 +40,7 @@ fn help_works_for_root_and_subcommands() {
         vec!["thread-watch-ensure", "--help"],
         vec!["service-watch", "--help"],
         vec!["tailnet-forward", "--help"],
+        vec!["secret-drop", "--help"],
         vec!["discord-profile", "--help"],
         vec!["todo", "--help"],
         vec!["event", "--help"],
