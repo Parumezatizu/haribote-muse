@@ -296,10 +296,12 @@ fn end_to_end_form_post_saves_to_vault_and_leaks_nothing() {
     );
     assert!(server.url.as_str().starts_with("http://127.0.0.1:"));
     assert_eq!(server.token.len(), 43);
-    assert!(server
-        .token
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    assert!(
+        server
+            .token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
     let startup = server.startup_lines.join("\n");
     assert!(startup.contains("site: https://pixai.art"));
     assert!(startup.contains("label: PixAI"));
@@ -317,12 +319,16 @@ fn end_to_end_form_post_saves_to_vault_and_leaks_nothing() {
         let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         let environ = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
         for needle in [password, identifier] {
-            assert!(!cmdline
-                .windows(needle.len())
-                .any(|w| w == needle.as_bytes()));
-            assert!(!environ
-                .windows(needle.len())
-                .any(|w| w == needle.as_bytes()));
+            assert!(
+                !cmdline
+                    .windows(needle.len())
+                    .any(|w| w == needle.as_bytes())
+            );
+            assert!(
+                !environ
+                    .windows(needle.len())
+                    .any(|w| w == needle.as_bytes())
+            );
         }
     }
 
@@ -368,10 +374,12 @@ fn end_to_end_form_post_saves_to_vault_and_leaks_nothing() {
         .unwrap()
         .to_string();
     assert_eq!(handle.len(), "vault_".len() + 12);
-    assert!(handle
-        .trim_start_matches("vault_")
-        .bytes()
-        .all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        handle
+            .trim_start_matches("vault_")
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    );
     assert!(!post.body.contains(password));
     assert!(!post.body.contains(identifier));
     assert!(!post.body.contains(&server.token));
@@ -419,12 +427,16 @@ fn end_to_end_form_post_saves_to_vault_and_leaks_nothing() {
         ]
     );
     let vault_bytes = fs::read(vault_dir.join("vault.json.enc")).unwrap();
-    assert!(!vault_bytes
-        .windows(password.len())
-        .any(|w| w == password.as_bytes()));
-    assert!(!vault_bytes
-        .windows(identifier.len())
-        .any(|w| w == identifier.as_bytes()));
+    assert!(
+        !vault_bytes
+            .windows(password.len())
+            .any(|w| w == password.as_bytes())
+    );
+    assert!(
+        !vault_bytes
+            .windows(identifier.len())
+            .any(|w| w == identifier.as_bytes())
+    );
     // No plaintext secret anywhere in the generated tree (no logs/temp files).
     assert_tree_has_no_bytes(&home, &[password, identifier]);
 
@@ -637,11 +649,13 @@ fn ttl_expiry_ends_server_and_rejects_requests() {
     );
 
     // No vault files should have been created without a submission.
-    assert!(!home
-        .join("hermes")
-        .join("vault")
-        .join("vault.json.enc")
-        .exists());
+    assert!(
+        !home
+            .join("hermes")
+            .join("vault")
+            .join("vault.json.enc")
+            .exists()
+    );
     let _ = fs::remove_dir_all(home);
 }
 

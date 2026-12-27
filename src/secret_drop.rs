@@ -20,12 +20,12 @@
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use clap::Args as ClapArgs;
 use rand::RngCore;
 use serde::Serialize;
@@ -839,9 +839,9 @@ mod vault {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
 
-    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-    use serde::ser::{SerializeMap, SerializeSeq};
+    use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
     use serde::Serializer;
+    use serde::ser::{SerializeMap, SerializeSeq};
 
     type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
     type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
@@ -1352,9 +1352,11 @@ mod tests {
     fn token_comparison_is_exact_and_token_is_high_entropy() {
         let token = generate_token();
         assert_eq!(token.len(), 43);
-        assert!(token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        assert!(
+            token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
         let state = ServerState {
             token_hash: hash_token(&token),
             used: AtomicBool::new(false),
@@ -1377,14 +1379,18 @@ mod tests {
             used: AtomicBool::new(false),
             in_flight: AtomicBool::new(false),
         };
-        assert!(state
-            .used
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok());
-        assert!(state
-            .used
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err());
+        assert!(
+            state
+                .used
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        );
+        assert!(
+            state
+                .used
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        );
         assert!(state.used.load(Ordering::SeqCst));
     }
 
