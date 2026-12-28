@@ -3,6 +3,7 @@ mod discord_profile;
 mod error_watch;
 mod events;
 mod features;
+mod inmu_route;
 mod sanitize_check;
 mod secret_drop;
 mod service_watch;
@@ -91,6 +92,9 @@ enum Commands {
     /// or a LAN. --bind accepts only loopback or Tailscale/tailnet addresses.
     #[command(name = "secret-drop")]
     SecretDrop(secret_drop::Args),
+    /// Route inmu prompts to Engramer memory or a llama.cpp fallback server
+    #[command(name = "inmu-route")]
+    InmuRoute(inmu_route::Args),
 }
 
 fn gate(cli_features_file: Option<&str>, feature_id: &str) -> Result<(), ExitCode> {
@@ -195,6 +199,10 @@ async fn main() -> ExitCode {
         Commands::SecretDrop(args) => {
             gate_cmd!("secret-drop");
             secret_drop::run(&args).await
+        }
+        Commands::InmuRoute(args) => {
+            gate_cmd!("inmu-route");
+            inmu_route::run(&args)
         }
     };
     ExitCode::from(code as u8)

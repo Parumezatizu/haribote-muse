@@ -18,13 +18,13 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 - **入口**: Discord DM → Hermes Gateway（受付・即答・タスク振り分け・承認仲介）
 - **実行**: T3 Code threads（リポジトリ作業） / Hermes `delegate_task`（非開発タスク）
 - **記憶（任意）**: `babelea-memory-consolidator` 等の外部長期記憶デーモン（Tier 1 SSOT / Tier 2 episodes / Tier 3 thread history）。エージェント固有の対話設定は Hermes 内蔵メモリに分離
-- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `thread-watch-gc` / `service-watch` / `error-watch` / `tailnet-forward` / `secret-drop` / `discord-profile` / `task` / `todo` / `event` / `inbox` / `verify-thread` / `capacity` / `stats` / `sanitize-check` / `features`）
-- **機能選択（Features）**: 実装済み全機能を `muse-ops features` と `~/.config/muse-ops/features.json` で取捨選択できる（既定は全機能有効）。詳細は [`docs/FEATURES.md`](docs/FEATURES.md)
+- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `thread-watch-gc` / `service-watch` / `error-watch` / `tailnet-forward` / `secret-drop` / `discord-profile` / `task` / `todo` / `event` / `inbox` / `verify-thread` / `capacity` / `stats` / `sanitize-check` / `inmu-route` / `features`）
+- **機能選択（Features）**: 実装済み全機能を `muse-ops features` と `~/.config/muse-ops/features.json` で取捨選択できる（既存 15 機能は既定で有効、新規の `secret_drop` / `inmu_route` は既定で無効の opt-in）。詳細は [`docs/FEATURES.md`](docs/FEATURES.md)
 - **外部公開なし**: daemon は loopback、遠隔アクセスは Tailscale 等の閉域網限定（詳細は `docs/architecture.md`）
 
 ## 機能選択（Features）・プロファイル・クイックスタート
 
-このリポジトリの全機能は既定で有効ですが、`muse-ops features` で必要なものだけを有効化できます。全機能の目的・対応コマンド/フック・依存・既定値・無効化時の挙動は [`docs/FEATURES.md`](docs/FEATURES.md)、公開前の確認項目は [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md)、設定例は [`config/features.example.json`](config/features.example.json) を参照してください。
+既存 15 機能は既定で有効で、新規の `secret_drop` / `inmu_route` は既定で無効（opt-in）です。`muse-ops features` で必要なものだけを有効化できます（`full` プロファイルまたは `config/features.example.json` で全 17 機能を有効化できます）。全機能の目的・対応コマンド/フック・依存・既定値・無効化時の挙動は [`docs/FEATURES.md`](docs/FEATURES.md)、公開前の確認項目は [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md)、設定例は [`config/features.example.json`](config/features.example.json) を参照してください。
 リリース用の日付別変更履歴は [`CHANGELOG.md`](CHANGELOG.md) を参照してください。
 
 ### クイックスタート
@@ -33,7 +33,7 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 cargo build --release
 install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
 
-# 設定なし = 全機能有効（従来どおり）。必要に応じてプロファイルを適用する
+# 設定なし = 既存 15 機能が有効（新規 opt-in 2 機能は無効）。必要に応じてプロファイルを適用する
 muse-ops features list                    # 機能一覧（--json で機械可読）
 muse-ops features apply-profile minimal   # minimal | core | full
 muse-ops features enable thread_watch     # 個別トグル（冪等、依存は自動有効化）
@@ -47,8 +47,8 @@ muse-ops features is-enabled capacity     # exit 0=enabled / 1=disabled / 2=unkn
 | プロファイル | 含まれる機能 | 用途 |
 |---|---|---|
 | `minimal` | `sanitize_check`, `task_store` | 公開前検査とタスク保存だけの最小構成 |
-| `core` | `minimal` + `todo`, `event_inbox`, `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch`, `verify_thread`, `capacity`, `stats` | T3 監視・受信箱・plugin wake までの標準構成（Discord profile / tailnet forward なし） |
-| `full` | 全 16 機能 | 全機能を有効化（設定ファイルなしの既定と同じ） |
+| `core` | `minimal` + `todo`, `event_inbox`, `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch`, `verify_thread`, `capacity`, `stats` | T3 監視・受信箱・plugin wake までの標準構成（Discord profile / tailnet forward / secret-drop / inmu-route なし） |
+| `full` | 全 17 機能 | 全機能を有効化（opt-in の `secret_drop` / `inmu_route` も含む） |
 
 ### 公開機能一覧（概要）
 
@@ -58,7 +58,7 @@ muse-ops features is-enabled capacity     # exit 0=enabled / 1=disabled / 2=unkn
 | watcher | `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch` | `thread-watch*` / `error-watch` / `service-watch`、plugin フック、cron ラッパー |
 | verification | `verify_thread`, `sanitize_check` | `verify-thread` / `sanitize-check` |
 | operations | `capacity`, `stats` | `capacity` / `stats` |
-| integration | `discord_profile`, `tailnet_forward`, `secret_drop` | `discord-profile` + hook、`tailnet-forward` + systemd 例、`secret-drop` |
+| integration | `discord_profile`, `tailnet_forward`, `secret_drop`（既定無効）, `inmu_route`（既定無効） | `discord-profile` + hook、`tailnet-forward` + systemd 例、`secret-drop`、`inmu-route` |
 
 ### 無効化時の挙動
 
@@ -91,7 +91,7 @@ scripts/install-t3-thread-watch-plugin.sh install
 ```
 Cargo.toml / Cargo.lock              Rust crate（バイナリ名 muse-ops）
 src/                                 Rust 実装（機能カタログ/トグルは src/features.rs）
-tests/                               結合テスト（cli.rs / features.rs / secret_drop.rs / discord_profile.rs / todo.rs / task_store.rs / error_watch.rs 他）
+tests/                               結合テスト（cli.rs / features.rs / secret_drop.rs / inmu_route.rs / discord_profile.rs / todo.rs / task_store.rs / error_watch.rs 他）
 tests/plugin/                        plugin / hook の Python 単体テスト
 scripts/muse-ops-thread-watch.sh     Hermes cron 用の薄いラッパー（features 尊重）
 scripts/muse-ops-service-watch.sh    Hermes cron 用の薄いラッパー（features 尊重）
@@ -106,6 +106,7 @@ config/.env.example                        環境変数の名前だけのサン�
 config/features.example.json               機能設定サンプル
 docs/architecture.md                       全体アーキテクチャ
 docs/FEATURES.md                           全機能カタログ・プロファイル・トグル仕様
+docs/INMU_ROUTE.md                         inmu-route の仕様・セットアップ・llama-server 例
 docs/RELEASE_CHECKLIST.md                  公開機能チェックリストと検証手順
 DECISIONS.md                               設計判断の記録（secret-drop の Vault 連携など）
 skills/                                    Hermes 用スキル
@@ -131,7 +132,7 @@ install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
 1. **CLI 引数**（例: `--health-url`, `--state-dir`, `--hermes-home`, `--features-file`）
 2. **プロセス環境変数**（例: `T3_HEALTH_URL`, `STATE_DIR`, `HERMES_HOME`, `MUSE_OPS_FEATURES_FILE`）
 3. **`$HERMES_ENV_PATH`（既定 `$HERMES_HOME/.env`）** — `discord-profile` のシークレット（`DISCORD_BOT_TOKEN`, `OPENCODE_GO_API_KEY`）のみフォールバック参照
-4. **組み込み既定値**（パス系は `HERMES_HOME` の値を基準に展開。機能設定は `~/.config/muse-ops/features.json`、無ければ全機能有効）
+4. **組み込み既定値**（パス系は `HERMES_HOME` の値を基準に展開。機能設定は `~/.config/muse-ops/features.json`、無ければ既存 15 機能は有効・新規 `secret_drop` / `inmu_route` は無効）
 
 各サブコマンドの CLI 引数は `muse-ops <subcommand> --help` で確認できます。
 
@@ -540,7 +541,7 @@ FORWARD_LISTEN_HOSTS=<tailnet-ipv4>,<tailnet-ipv6> \
   muse-ops tailnet-forward
 ```
 
-### `muse-ops secret-drop`（tailnet 限定ワンタイム Vault 投入フォーム）
+### `muse-ops secret-drop`（tailnet 限定ワンタイム Vault 投入フォーム、既定無効の opt-in）
 
 Discord DM でログイン情報を送らずに、iPhone 等の tailnet 端末で開ける **1 回限りの URL 入力フォーム** から Hermes Vault の `login` アイテムへ直接保存します。提出された ID / パスワードは `muse-ops` プロセス内で暗号化され、stdout / stderr / ログ / URL / 引数 / 環境変数には出ません。成功時に CLI が最後に出力するのは Vault の handle 1 行だけです。
 
@@ -574,6 +575,8 @@ muse-ops secret-drop --site https://pixai.art --label PixAI --bind <tailnet-ipv4
 | — | `--bind` | 任意 | `127.0.0.1` | listen する loopback / tailnet IP（公開 IP・LAN IP は拒否） |
 | — | `--port` | 任意 | `0` | listen ポート（`0` で空きポート自動選択） |
 | — | `--ttl` | 任意 | `180` | URL の有効秒数（`1..=86400`） |
+
+- 機能トグル: `secret_drop` は既定無効の opt-in。使用前に `muse-ops features enable secret_drop`（または `muse-ops features apply-profile full`）で有効化します。無効時は `secret-drop` が exit 3 になります。
 
 ### `muse-ops discord-profile`
 
@@ -651,6 +654,28 @@ T3 state DB のアクティブスレッド・稼働中サブエージェント�
 ### `muse-ops stats [--days N] [--json]`（運用テレメトリ集計）
 
 `events.jsonl`・`task_store`・T3 SQLite から、期間内（既定7日、`--now` で基準時刻を上書き可）のモデル別完了率、503/429 エラー率、平均所要時間、イベントの verify/dismiss 率、未検証滞留時間、タスクの blocked/stale/受入条件進捗をローカル集計します。`--events-file` / `--tasks-dir` / `--t3-db` で対象を上書きできます。
+
+### `muse-ops inmu-route`（inmu 応答ルーター）
+
+inmu 応答用の Engramer メモリ（JSON）と、下ネタ/性的/雑談用のローカル LLM（llama.cpp OpenAI 互換 server、既定 `http://127.0.0.1:8123` / `gemma4-atmos-sft`）をルーティングする純 Rust サブコマンドです。入力プロンプトを chat テンプレートに載せてトークン化し、メモリの最長 suffix lookup がヒットすれば貪欲生成で即答（`route=engramer`）、未ヒットなら `/v1/chat/completions` へフォールバック（`route=gay`）します。Python 実行時依存はありません。
+
+```bash
+# メモリとトークナイザを既定ディレクトリへ配置
+install -d ~/.local/share/muse-ops/inmu-route
+cp <dataset>/engram_chat_v3/engram_router_memory.json ~/.local/share/muse-ops/inmu-route/
+cp <dataset>/tokenizer/gemma4-12b/tokenizer.json ~/.local/share/muse-ops/inmu-route/
+
+# 実行例
+muse-ops inmu-route ask "114514の読み方教えて"
+muse-ops inmu-route ask "114514の読み方教えて" --json
+# => {"route":"engramer","answer":"いいよ、こいよ","prompt":"114514の読み方教えて","engramer_tokens":[...],"engramer_hit":true,"fallback_used":false}
+muse-ops inmu-route ask "朝のあいさつは？" --mode gay --base-url http://127.0.0.1:8123 --json
+```
+
+- 主なフラグ/環境変数: `--memory`（`MUSE_INMU_MEMORY`）、`--tokenizer`（`MUSE_INMU_TOKENIZER`）、`--base-url`（`MUSE_INMU_BASE_URL`）、`--model`（`MUSE_INMU_MODEL`、既定 `gemma4-atmos-sft`）、`--max-tokens`（既定 128）、`--timeout-secs`、`--mode auto|engramer|gay`、`--json`、`--verbose`。
+- `--json` のエラー時も `error` フィールド付き JSON を返し非ゼロ終了します。`--mode engramer` はサーバー無しで動作します。
+- 詳細（メモリ JSON 形式・ルーティング仕様・llama-server 例・検証コマンド・既知の制約）は [`docs/INMU_ROUTE.md`](docs/INMU_ROUTE.md) を参照。
+- 機能トグル: `inmu_route`（既定無効の opt-in。`muse-ops features enable inmu_route` / `apply-profile full` で有効化、無効時は exit 3）。
 
 ### `muse-ops sanitize-check`（公開前サニタイズ検査）
 

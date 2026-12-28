@@ -62,6 +62,8 @@ fn help_works_for_root_and_subcommands() {
         vec!["verify-thread", "--help"],
         vec!["capacity", "--help"],
         vec!["stats", "--help"],
+        vec!["inmu-route", "--help"],
+        vec!["inmu-route", "ask", "--help"],
     ] {
         let out = Command::new(bin()).args(&args).output().unwrap();
         assert!(out.status.success(), "args={args:?}");

@@ -26,6 +26,16 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+fn enabled_features_file(home: &Path) -> PathBuf {
+    let path = home.join("features.json");
+    fs::write(
+        &path,
+        r#"{"version":1,"profile":"custom","features":{"secret_drop":true}}"#,
+    )
+    .unwrap();
+    path
+}
+
 struct Server {
     child: Child,
     url: Url,
@@ -45,12 +55,13 @@ struct Finished {
 impl Server {
     fn start(home: &Path, extra_args: &[&str]) -> Self {
         let hermes_home = home.join("hermes");
+        let features_file = enabled_features_file(home);
         let mut cmd = Command::new(bin());
         cmd.arg("secret-drop")
             .args(extra_args)
             .env("HOME", home)
             .env("HERMES_HOME", &hermes_home)
-            .env_remove("MUSE_OPS_FEATURES_FILE")
+            .env("MUSE_OPS_FEATURES_FILE", &features_file)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -794,11 +805,12 @@ fn bind_and_argument_validation_rejects_unsafe_targets() {
             "--site",
         ),
     ] {
+        let features_file = enabled_features_file(&home);
         let out = Command::new(bin())
             .args(&args)
             .env("HOME", &home)
             .env("HERMES_HOME", home.join("hermes"))
-            .env_remove("MUSE_OPS_FEATURES_FILE")
+            .env("MUSE_OPS_FEATURES_FILE", &features_file)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "args={args:?}");
@@ -811,6 +823,7 @@ fn bind_and_argument_validation_rejects_unsafe_targets() {
     let keychain_home = home.join("keychain-hermes");
     fs::create_dir_all(keychain_home.join("vault")).unwrap();
     fs::write(keychain_home.join("vault").join("vault.keyref"), "{}").unwrap();
+    let features_file = enabled_features_file(&home);
     let out = Command::new(bin())
         .args([
             "secret-drop",
@@ -822,7 +835,7 @@ fn bind_and_argument_validation_rejects_unsafe_targets() {
             keychain_home.to_str().unwrap(),
         ])
         .env("HOME", &home)
-        .env_remove("MUSE_OPS_FEATURES_FILE")
+        .env("MUSE_OPS_FEATURES_FILE", &features_file)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));

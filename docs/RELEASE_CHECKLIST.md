@@ -24,6 +24,7 @@
 | discord-profile + hook + usage wrapper | `src/discord_profile.rs`, `hooks/discord-profile-sync/`, `scripts/muse-ops-discord-profile*.sh` | `discord_profile` | `tests/discord_profile.rs`, `tests/plugin/test_discord_profile_hook.py` | 確認済み |
 | tailnet-forward + systemd 例 | `src/tailnet_forward.rs`, `systemd/t3-tailnet-forward.service.example` | `tailnet_forward` | `tests/cli.rs` | 確認済み |
 | secret-drop | `src/secret_drop.rs` | `secret_drop` | `tests/secret_drop.rs`, `tests/cli.rs`, `tests/features.rs` | 確認済み |
+| inmu-route | `src/inmu_route.rs`, `docs/INMU_ROUTE.md` | `inmu_route` | `tests/inmu_route.rs`, `tests/cli.rs`, `tests/features.rs` | 確認済み |
 | sanitize-check | `src/sanitize_check.rs` | `sanitize_check` | `tests/sanitize_check.rs` | 確認済み |
 | features（一覧・状態・トグル・プロファイル・機械判定） | `src/features.rs`, `config/features.example.json`, `docs/FEATURES.md` | 常時利用可 | `tests/features.rs`（12 テスト） | 確認済み |
 | plugin install / rollback スクリプト | `scripts/install-t3-thread-watch-plugin.sh` | `thread_watch_auto` 等 | shell syntax / 内容確認 | 確認済み |
@@ -40,7 +41,7 @@
 - `~/.hermes/hooks/discord-profile-sync/` は変更前 repo 版と一致。repo 側で `discord_profile` 機能チェックを追加した。
 - `~/.hermes/plugins/` 配下の他プラグイン（`rustcrawl`, `hermes-mobile-app-connector` 等）は本リポジトリの対象外。
 - `~/.config/muse-ops/todo.json`、`~/.local/share/muse-ops/`、`~/.hermes/cache/`、`~/.hermes/cron/`、`~/.hermes/config.yaml`、`.env`、`docs/internal/` は実行時データ・ローカル設定・内部メモであり公開しない（`.gitignore` と `sanitize-check` で保護）。
-- 作業開始時点で live に `~/.config/muse-ops/features.json` は無く、既定どおり全機能有効。
+- 作業開始時点で live に `~/.config/muse-ops/features.json` は無く、既存 15 機能は既定どおり有効（新規 `secret_drop` / `inmu_route` は既定無効）。
 
 ## 3. サニタイズ / 秘密情報チェック
 
@@ -66,19 +67,29 @@
 
 ## 4. 機能トグル実動作の確認
 
-- [x] `features list --json`: 16 機能、ID / 名前 / 説明 / カテゴリ / default / enabled / 依存 / 有効化・無効化コマンドを出力
+- [x] `features list --json`: 17 機能、ID / 名前 / 説明 / カテゴリ / default / enabled / 依存 / 有効化・無効化コマンドを出力
 - [x] `features status [ID] [--json]`: 全体サマリ・個別詳細を出力
 - [x] `features enable/disable`: `~/.config/muse-ops/features.json`（`--features-file` 上書き可）へ原子的書き込み（0700/0600）、冪等、不明 ID は exit 2、依存違反は exit 2
-- [x] `features apply-profile minimal|core|full`: 2 / 13 / 16 機能を適用、不正プロファイルは exit 2
+- [x] `features apply-profile minimal|core|full`: 2 / 13 / 17 機能を適用、不正プロファイルは exit 2
 - [x] `features is-enabled <ID>`: exit 0=enabled / 1=disabled / 2=unknown
 - [x] 無効な CLI コマンドは exit 3 + 有効化案内（`--features-file` / 環境変数 / 既定パスすべて対応）
 - [x] plugin（Python）が features 設定を読み、無効な `post_tool_call` / inbox wake ポーラー・`pre_gateway_dispatch` / `/todo` を登録せず実行時も skip
 - [x] `hooks/discord-profile-sync` が `discord_profile` 無効時に起動を skip
 - [x] cron ラッパー（thread-watch / service-watch / error-watch / discord-profile / usage）が無効時に無出力・exit 0
-- [x] 設定ファイルなし = 全機能有効（既存テストがすべて従来どおりパス）
+- [x] 設定ファイルなし = 既存 15 機能有効・新規 `secret_drop` / `inmu_route` は無効（opt-in）
 - [x] 壊れた features ファイル: Rust CLI は exit 1 で明示エラー、plugin / hook は警告して全機能有効へフォールバック
 
 ## 5. テスト・ビルド実出力
+
+### 2026-12-28 (JST) master 統合後（secret-drop / inmu-route / CHANGELOG 取り込み）
+
+- `cargo test`（単一構成で全テスト）: **140 passed, 0 failed**
+  - 内訳: unit 52 / cli 13 / concurrency 2 / discord_profile 11 / error_watch 8 / features 12 / inmu_route 10 / p0_watch_and_gc 3 / p1_features 3 / p2_features 2 / sanitize_check 2 / secret_drop 5 / task_store 10 / todo 7
+- `muse-ops sanitize-check --root . --include-untracked --json`: `ok: true`, `findings: []`（62 files scanned）
+- `cargo clippy --all-targets --all-features -- -D warnings`: 新規ファイルの警告なし。既存ファイルの master 時点からの既存警告により非ゼロ終了。
+- `cargo fmt --check`: 既存ファイルが現行 rustfmt 1.11.0 と不一致のため非ゼロ終了（無関係ファイルは未整形）。
+
+### 2026-12-25 (JST) 公開リリース時点（履歴）
 
 環境: Linux, Rust toolchain (`cargo`), Python 3。すべてこの worktree で実行。
 

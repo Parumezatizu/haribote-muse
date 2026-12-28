@@ -79,17 +79,17 @@ fn features_subcommands_help_works() {
 }
 
 #[test]
-fn list_defaults_to_all_enabled_with_complete_catalog_fields() {
+fn list_defaults_have_existing_features_enabled_and_new_opt_in_features_disabled() {
     let home = temp_dir("list-default");
     let features_file = home.join("missing-features.json");
     let out = run(&home, &features_file, &["features", "list", "--json"]);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let v = json(&out);
     assert_eq!(v["fileExists"], false);
-    assert_eq!(v["profile"], "full");
-    assert_eq!(v["total"], 16);
-    assert_eq!(v["enabledCount"], 16);
-    assert_eq!(v["disabledCount"], 0);
+    assert_eq!(v["profile"], "custom");
+    assert_eq!(v["total"], 17);
+    assert_eq!(v["enabledCount"], 15);
+    assert_eq!(v["disabledCount"], 2);
     assert!(v["profiles"]["minimal"].is_array());
     assert!(v["profiles"]["core"].is_array());
     assert!(v["profiles"]["full"].is_array());
@@ -112,13 +112,16 @@ fn list_defaults_to_all_enabled_with_complete_catalog_fields() {
         "discord_profile",
         "tailnet_forward",
         "secret_drop",
+        "inmu_route",
         "sanitize_check",
     ] {
         assert!(ids.contains(&required), "missing feature {required}");
     }
     for f in features {
-        assert_eq!(f["enabled"], true, "{f}");
-        assert_eq!(f["default"], true, "{f}");
+        let id = f["id"].as_str().unwrap();
+        let expected = id != "secret_drop" && id != "inmu_route";
+        assert_eq!(f["default"], expected, "{f}");
+        assert_eq!(f["enabled"], expected, "{f}");
         assert_eq!(f["source"], "default", "{f}");
         for key in [
             "name",
@@ -214,7 +217,7 @@ fn enable_disable_persist_atomically_idempotent_and_enforce_dependencies() {
     assert_eq!(payload["feature"]["enabled"], true);
     assert_eq!(payload["feature"]["configuredEnabled"], true);
     let list = run(&home, &features_file, &["features", "list", "--json"]);
-    assert_eq!(json(&list)["profile"], "full");
+    assert_eq!(json(&list)["profile"], "custom");
 }
 
 #[test]
@@ -248,7 +251,7 @@ fn apply_profile_minimal_core_full_and_invalid_profile() {
         vec!["sanitize_check".to_string(), "task_store".to_string()]
     );
     assert_eq!(list["enabledCount"], 2);
-    assert_eq!(list["disabledCount"], 14);
+    assert_eq!(list["disabledCount"], 15);
 
     let core = run(&home, &features_file, &["features", "apply-profile", "core", "--json"]);
     assert!(core.status.success(), "stderr={}", stderr(&core));
@@ -260,13 +263,17 @@ fn apply_profile_minimal_core_full_and_invalid_profile() {
     assert!(ids.contains(&"inbox_wake".to_string()));
     assert!(!ids.contains(&"discord_profile".to_string()));
     assert!(!ids.contains(&"tailnet_forward".to_string()));
+    assert!(!ids.contains(&"secret_drop".to_string()));
+    assert!(!ids.contains(&"inmu_route".to_string()));
     assert_eq!(list_core["profile"], "core");
 
     let full = run(&home, &features_file, &["features", "apply-profile", "full"]);
     assert!(full.status.success());
     let list_full = json(&run(&home, &features_file, &["features", "list", "--json"]));
     assert_eq!(list_full["profile"], "full");
-    assert_eq!(enabled_ids(&list_full).len(), 16);
+    assert_eq!(enabled_ids(&list_full).len(), 17);
+    assert!(enabled_ids(&list_full).contains(&"secret_drop".to_string()));
+    assert!(enabled_ids(&list_full).contains(&"inmu_route".to_string()));
 
     let bad = run(&home, &features_file, &["features", "apply-profile", "bogus"]);
     assert_eq!(bad.status.code(), Some(2));
@@ -296,7 +303,7 @@ fn disabled_command_exits_3_with_guidance_while_enabled_commands_run() {
     let sv = json(&status);
     assert_eq!(sv["profile"], "minimal");
     assert_eq!(sv["enabledCount"], 2);
-    assert_eq!(sv["disabledCount"], 14);
+    assert_eq!(sv["disabledCount"], 15);
 
     // Enabled feature (sanitize-check) still works under minimal.
     let scan_dir = temp_dir("scan-clean");
@@ -450,6 +457,7 @@ fn cross_feature_flags_require_dependent_feature() {
         "discord_profile",
         "tailnet_forward",
         "secret_drop",
+        "inmu_route",
         "sanitize_check",
     ] {
         features.insert(id.to_string(), serde_json::Value::Bool(true));

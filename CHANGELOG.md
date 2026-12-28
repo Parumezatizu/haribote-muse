@@ -4,6 +4,35 @@
 
 機能の詳細は [`docs/FEATURES.md`](docs/FEATURES.md)、公開前の検証項目と実測結果は [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md) を参照してください。
 
+## 2026-12-28 (JST) — `a6a9c40`, `ff69e17`, `324527c`, `7145c5c`（master 統合）
+
+### Added
+
+- リリース用 CHANGELOG と README からの参照リンク (`a6a9c40`)
+  - `CHANGELOG.md` を追加し、日付別・実コミット基準の変更履歴を記録。
+- `muse-ops secret-drop` — tailnet 限定ワンタイム Vault 投入フォーム (`ff69e17`, `324527c`)
+  - loopback / Tailscale CGNAT / tailnet ULA にだけ bind し、1 回限りの URL フォームから Hermes Vault の `login` アイテムを直接保存（`secret_drop`）。
+  - Fernet 互換暗号化、`.vault.lock` flock、atomic write、token の SHA-256 constant-time 照合、zeroize バッファ、HTTP 制限・CSP・no-store を実装。
+  - 実シークレット・認証情報・実 tailnet IP は含めず、機能とテストのみを公開。
+  - 機能トグル `secret_drop` は**既定無効（opt-in）**。`muse-ops features enable secret_drop` または `apply-profile full` で有効化。
+- `muse-ops inmu-route` — Engramer メモリ + llama.cpp フォールバックのルーター (`7145c5c`)
+  - 純 Rust のトークン化・最長 suffix lookup・貪欲生成でメモリヒットを即答し、未ヒット時は OpenAI 互換 `/v1/chat/completions` へフォールバック（`inmu_route`）。
+  - メモリ JSON / tokenizer パス、base URL、model、mode（`auto` / `engramer` / `gay`）、timeout、`--json` を CLI 引数・環境変数で設定可能。
+  - 詳細仕様を [`docs/INMU_ROUTE.md`](docs/INMU_ROUTE.md) に追加。
+  - 機能トグル `inmu_route` は**既定無効（opt-in）**。`muse-ops features enable inmu_route` または `apply-profile full` で有効化。
+
+### Changed
+
+- 機能カタログを全 17 機能に拡張し、既存 15 機能は既定有効を維持したまま、新規 2 機能（`secret_drop`, `inmu_route`）は既定無効・`full` プロファイル/`config/features.example.json` で有効化する安全側の既定に統一。
+- `docs/FEATURES.md` / `docs/RELEASE_CHECKLIST.md` / `docs/architecture.md` / `README.md` を新機能・既定値・プロファイルに合わせて更新。
+
+### Verification
+
+- `cargo test`（既定機能・全機能とも feature フラグなしの単一構成）: **140 passed, 0 failed**
+- `muse-ops sanitize-check --root . --include-untracked --json`: `ok: true`, `findings: []`（62 files scanned）
+- `cargo clippy --all-targets --all-features -- -D warnings`: 新規ファイルに警告なし。既存ファイル（`src/*.rs`, `tests/todo.rs`）に master 時点からの既存警告 21 件があり、無関係ファイルは変更していない。
+- `cargo fmt --check`: 新規ファイルを含め master 時点の既存ファイルが現行 rustfmt（1.11.0）と不一致。無関係ファイルの一括整形は行っていない。
+
 ## 2026-12-25 (JST) — `e31e4a3`, `f5583d3`, `1cd6be1`, `a95460d`, `33f8f05`, `b559245`, `4da2daf`, `5a7d9ae`, `825756b`
 
 ### Added
@@ -70,5 +99,5 @@
 ---
 
 - 日付は JST (UTC+9) 基準です。
-- 機能の詳細（全 15 機能 ID・依存・無効化時の挙動・プロファイル）: [`docs/FEATURES.md`](docs/FEATURES.md)
+- 機能の詳細（全 17 機能 ID・依存・無効化時の挙動・プロファイル）: [`docs/FEATURES.md`](docs/FEATURES.md)
 - 検証詳細（テスト実出力・サニタイズ確認・公開前チェックリスト）: [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md)

@@ -17,6 +17,7 @@
     "discord_profile": true,
     "tailnet_forward": true,
     "secret_drop": true,
+    "inmu_route": true,
     "sanitize_check": true
   }
 }

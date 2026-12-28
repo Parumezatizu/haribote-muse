@@ -4,7 +4,8 @@
 
 ## 基本方針
 
-- **既定は全機能有効（後方互換）**。設定ファイルが無い環境では従来どおりすべてのコマンド・フックが動きます。
+- **既存 15 機能の既定は有効（後方互換）**。設定ファイルが無い環境では従来どおり動きます。
+- **新規の `secret_drop` / `inmu_route` は既定で無効（opt-in / 安全側）**。`features enable <id>`、`features apply-profile full`、または `features.json` で明示的に有効化します。
 - 機能の有効/無効は `~/.config/muse-ops/features.json`（1 ファイル、JSON）で管理します。
 - `muse-ops features` サブコマンドで調査・切替・プロファイル適用ができます。
 - **明示的な CLI 利用は拒否、自動処理はスキップ** を基本方針とします。
@@ -49,12 +50,13 @@
     "discord_profile": false,
     "tailnet_forward": false,
     "secret_drop": true,
+    "inmu_route": true,
     "sanitize_check": true
   }
 }
 ```
 
-- `features` に無い ID は既定値（すべて `true`）として扱います。
+- `features` に無い ID は各機能の既定値（既存 15 機能は `true`、`secret_drop` / `inmu_route` は `false`）として扱います。
 - `profile` は目安のラベルです。`features` が空で `profile` だけ書かれた `{"profile":"core"}` 形式も受理します。
 - 全機能 true の例は [`config/features.example.json`](../config/features.example.json) を参照してください。
 
@@ -110,7 +112,8 @@ muse-ops --features-file /path/to/features.json features list
 | `stats` | 運用テレメトリ集計（完了率・エラー率・滞留・受入進捗） | operations | `muse-ops stats` | なし | 有効 |
 | `discord_profile` | Discord Bot プロフィール同期（ctx/model/usage 分離更新） | integration | `muse-ops discord-profile`, `scripts/muse-ops-discord-profile*.sh`, `hooks/discord-profile-sync` | なし | 有効 |
 | `tailnet_forward` | Tailnet 限定 TCP 中継（loopback へ転送） | integration | `muse-ops tailnet-forward`, `systemd/t3-tailnet-forward.service.example` | なし | 有効 |
-| `secret_drop` | tailnet 限定の単回 URL フォームからログイン ID/パスワードを Hermes Vault へ直接保存 | integration | `muse-ops secret-drop` | なし | 有効 |
+| `secret_drop` | tailnet 限定の単回 URL フォームからログイン ID/パスワードを Hermes Vault へ直接保存 | integration | `muse-ops secret-drop` | なし | 無効（opt-in） |
+| `inmu_route` | inmu ルーター（Engramer メモリ優先・未ヒット時 llama.cpp フォールバック） | integration | `muse-ops inmu-route` | なし | 無効（opt-in） |
 | `sanitize_check` | 公開前サニタイズ検査（個人パス・Discord ID・private IP・秘密情報） | verification | `muse-ops sanitize-check` | なし | 有効 |
 
 ### 無効化時の挙動の詳細
@@ -129,6 +132,7 @@ muse-ops --features-file /path/to/features.json features list
 | `discord_profile` | `discord-profile` が exit 3 | hook は更新を起動しない。cron ラッパーは exit 0 無出力 |
 | `tailnet_forward` | `tailnet-forward` が exit 3 | systemd unit は別途 `systemctl --user disable --now` で停止する |
 | `secret_drop` | `secret-drop` が exit 3 | — |
+| `inmu_route` | `inmu-route` が exit 3 | — |
 | `verify_thread` / `capacity` / `stats` / `sanitize_check` | 各コマンドが exit 3 | — |
 
 ## プロファイル
@@ -137,12 +141,12 @@ muse-ops --features-file /path/to/features.json features list
 |---|---|---|
 | `minimal` | `sanitize_check`, `task_store` | まず公開前検査とタスク保存だけ使う最小構成。通知・監視・外部連携なし |
 | `core` | `minimal` + `todo`, `event_inbox`, `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch`, `verify_thread`, `capacity`, `stats` | T3 監視・受信箱・plugin wake まで含む標準運用。Discord プロフィール同期と tailnet 中継は含まない |
-| `full` | 全 16 機能 | このリポジトリの全機能を有効化（設定ファイルなしの既定と同じ） |
+| `full` | 全 17 機能 | このリポジトリの全機能を有効化（opt-in の `secret_drop` / `inmu_route` も含む） |
 
 ```bash
 muse-ops features apply-profile minimal   # => sanitize_check + task_store
-muse-ops features apply-profile core      # => Discord profile / tailnet forward 以外の 13 機能
-muse-ops features apply-profile full      # => 全 16 機能
+muse-ops features apply-profile core      # => Discord profile / tailnet forward / secret-drop / inmu-route 以外の 13 機能
+muse-ops features apply-profile full      # => 全 17 機能
 ```
 
 ## セットアップ例（必要な機能だけ入れる）
