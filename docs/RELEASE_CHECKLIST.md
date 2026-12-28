@@ -23,6 +23,7 @@
 | stats | `src/stats.rs` | `stats` | `tests/p2_features.rs` | 確認済み |
 | discord-profile + hook + usage wrapper | `src/discord_profile.rs`, `hooks/discord-profile-sync/`, `scripts/muse-ops-discord-profile*.sh` | `discord_profile` | `tests/discord_profile.rs`, `tests/plugin/test_discord_profile_hook.py` | 確認済み |
 | tailnet-forward + systemd 例 | `src/tailnet_forward.rs`, `systemd/t3-tailnet-forward.service.example` | `tailnet_forward` | `tests/cli.rs` | 確認済み |
+| secret-drop | `src/secret_drop.rs` | `secret_drop` | `tests/secret_drop.rs`, `tests/cli.rs`, `tests/features.rs` | 確認済み |
 | sanitize-check | `src/sanitize_check.rs` | `sanitize_check` | `tests/sanitize_check.rs` | 確認済み |
 | features（一覧・状態・トグル・プロファイル・機械判定） | `src/features.rs`, `config/features.example.json`, `docs/FEATURES.md` | 常時利用可 | `tests/features.rs`（12 テスト） | 確認済み |
 | plugin install / rollback スクリプト | `scripts/install-t3-thread-watch-plugin.sh` | `thread_watch_auto` 等 | shell syntax / 内容確認 | 確認済み |
@@ -65,10 +66,10 @@
 
 ## 4. 機能トグル実動作の確認
 
-- [x] `features list --json`: 15 機能、ID / 名前 / 説明 / カテゴリ / default / enabled / 依存 / 有効化・無効化コマンドを出力
+- [x] `features list --json`: 16 機能、ID / 名前 / 説明 / カテゴリ / default / enabled / 依存 / 有効化・無効化コマンドを出力
 - [x] `features status [ID] [--json]`: 全体サマリ・個別詳細を出力
 - [x] `features enable/disable`: `~/.config/muse-ops/features.json`（`--features-file` 上書き可）へ原子的書き込み（0700/0600）、冪等、不明 ID は exit 2、依存違反は exit 2
-- [x] `features apply-profile minimal|core|full`: 2 / 13 / 15 機能を適用、不正プロファイルは exit 2
+- [x] `features apply-profile minimal|core|full`: 2 / 13 / 16 機能を適用、不正プロファイルは exit 2
 - [x] `features is-enabled <ID>`: exit 0=enabled / 1=disabled / 2=unknown
 - [x] 無効な CLI コマンドは exit 3 + 有効化案内（`--features-file` / 環境変数 / 既定パスすべて対応）
 - [x] plugin（Python）が features 設定を読み、無効な `post_tool_call` / inbox wake ポーラー・`pre_gateway_dispatch` / `/todo` を登録せず実行時も skip
