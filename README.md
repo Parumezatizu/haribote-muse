@@ -25,6 +25,7 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 ## 機能選択（Features）・プロファイル・クイックスタート
 
 このリポジトリの全機能は既定で有効ですが、`muse-ops features` で必要なものだけを有効化できます。全機能の目的・対応コマンド/フック・依存・既定値・無効化時の挙動は [`docs/FEATURES.md`](docs/FEATURES.md)、公開前の確認項目は [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md)、設定例は [`config/features.example.json`](config/features.example.json) を参照してください。
+リリース用の日付別変更履歴は [`CHANGELOG.md`](CHANGELOG.md) を参照してください。
 
 ### クイックスタート
 
