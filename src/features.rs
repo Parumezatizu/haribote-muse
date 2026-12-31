@@ -211,6 +211,18 @@ pub const FEATURES: &[FeatureDef] = &[
         notes: "FORWARD_LISTEN_HOSTS は必須。LAN には bind しない。",
     },
     FeatureDef {
+        id: "mcp_server",
+        name: "MCP stdio サーバー (mcp)",
+        description: "muse_ops の運用ツール（TODO/タスク/受信箱/cron）を MCP stdio サーバーとして公開する。",
+        category: "integration",
+        default_enabled: true,
+        dependencies: &["task_store"],
+        commands: &["mcp"],
+        hooks: &[],
+        assets: &["src/mcp.rs"],
+        notes: "--read-only で書き込み系ツールを非公開にできる。--allow-tools / --enable-tool で公開ツールを絞り込める。stdout は JSON-RPC 専用。",
+    },
+    FeatureDef {
         id: "secret_drop",
         name: "ワンタイムVault投入フォーム (secret-drop)",
         description: "tailnet 限定の単回URLフォームからログインID/パスワードを入力し、Hermes Vault の login アイテムとして直接保存する。",
@@ -270,6 +282,7 @@ pub fn profile_features(name: &str) -> Option<&'static [&'static str]> {
         "verify_thread",
         "capacity",
         "stats",
+        "mcp_server",
     ];
     const FULL: &[&str] = &[
         "task_store",
@@ -289,6 +302,7 @@ pub fn profile_features(name: &str) -> Option<&'static [&'static str]> {
         "secret_drop",
         "inmu_route",
         "sanitize_check",
+        "mcp_server",
     ];
     match name {
         "minimal" => Some(MINIMAL),
@@ -317,6 +331,7 @@ pub fn feature_for_command(command: &str) -> Option<&'static str> {
         "capacity" => Some("capacity"),
         "stats" => Some("stats"),
         "inmu-route" => Some("inmu_route"),
+        "mcp" => Some("mcp_server"),
         _ => None,
     }
 }

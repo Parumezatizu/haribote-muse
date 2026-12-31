@@ -94,7 +94,7 @@ pub struct AskArgs {
     #[arg(long, value_name = "SECS")]
     pub timeout_secs: Option<u64>,
 
-    /// Routing mode: auto (Engramer then fallback), engramer (memory only), gay (fallback only)
+    /// Routing mode: auto (Engramer then fallback LLM), engramer (memory only), gay (fallback LLM only; legacy identifier)
     #[arg(long, value_enum, default_value_t = Mode::Auto)]
     pub mode: Mode,
 

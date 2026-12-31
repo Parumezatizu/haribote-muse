@@ -18,13 +18,13 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 - **入口**: Discord DM → Hermes Gateway（受付・即答・タスク振り分け・承認仲介）
 - **実行**: T3 Code threads（リポジトリ作業） / Hermes `delegate_task`（非開発タスク）
 - **記憶（任意）**: `babelea-memory-consolidator` 等の外部長期記憶デーモン（Tier 1 SSOT / Tier 2 episodes / Tier 3 thread history）。エージェント固有の対話設定は Hermes 内蔵メモリに分離
-- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `thread-watch-gc` / `service-watch` / `error-watch` / `tailnet-forward` / `secret-drop` / `discord-profile` / `task` / `todo` / `event` / `inbox` / `verify-thread` / `capacity` / `stats` / `sanitize-check` / `inmu-route` / `features`）
-- **機能選択（Features）**: 実装済み全機能を `muse-ops features` と `~/.config/muse-ops/features.json` で取捨選択できる（既存 15 機能は既定で有効、新規の `secret_drop` / `inmu_route` は既定で無効の opt-in）。詳細は [`docs/FEATURES.md`](docs/FEATURES.md)
+- **監視・中継**: Rust バイナリ `muse-ops`（`thread-watch` / `thread-watch-ensure` / `thread-watch-gc` / `service-watch` / `error-watch` / `tailnet-forward` / `secret-drop` / `discord-profile` / `task` / `todo` / `event` / `inbox` / `verify-thread` / `capacity` / `stats` / `mcp` / `sanitize-check` / `inmu-route` / `features`）
+- **機能選択（Features）**: 実装済み全機能を `muse-ops features` と `~/.config/muse-ops/features.json` で取捨選択できる（既定 16 機能は有効、新規の `secret_drop` / `inmu_route` は既定で無効の opt-in）。詳細は [`docs/FEATURES.md`](docs/FEATURES.md)
 - **外部公開なし**: daemon は loopback、遠隔アクセスは Tailscale 等の閉域網限定（詳細は `docs/architecture.md`）
 
 ## 機能選択（Features）・プロファイル・クイックスタート
 
-既存 15 機能は既定で有効で、新規の `secret_drop` / `inmu_route` は既定で無効（opt-in）です。`muse-ops features` で必要なものだけを有効化できます（`full` プロファイルまたは `config/features.example.json` で全 17 機能を有効化できます）。全機能の目的・対応コマンド/フック・依存・既定値・無効化時の挙動は [`docs/FEATURES.md`](docs/FEATURES.md)、公開前の確認項目は [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md)、設定例は [`config/features.example.json`](config/features.example.json) を参照してください。
+既定 16 機能は有効で、新規の `secret_drop` / `inmu_route` は既定で無効（opt-in）です。`muse-ops features` で必要なものだけを有効化できます（`full` プロファイルまたは `config/features.example.json` で全 18 機能を有効化できます）。全機能の目的・対応コマンド/フック・依存・既定値・無効化時の挙動は [`docs/FEATURES.md`](docs/FEATURES.md)、公開前の確認項目は [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md)、設定例は [`config/features.example.json`](config/features.example.json) を参照してください。
 リリース用の日付別変更履歴は [`CHANGELOG.md`](CHANGELOG.md) を参照してください。
 
 ### クイックスタート
@@ -33,7 +33,7 @@ Hermes Agent を窓口とし、T3 Code へのリポジトリ作業委託・進�
 cargo build --release
 install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
 
-# 設定なし = 既存 15 機能が有効（新規 opt-in 2 機能は無効）。必要に応じてプロファイルを適用する
+# 設定なし = 既定 16 機能が有効（新規 opt-in 2 機能は無効）。必要に応じてプロファイルを適用する
 muse-ops features list                    # 機能一覧（--json で機械可読）
 muse-ops features apply-profile minimal   # minimal | core | full
 muse-ops features enable thread_watch     # 個別トグル（冪等、依存は自動有効化）
@@ -47,8 +47,8 @@ muse-ops features is-enabled capacity     # exit 0=enabled / 1=disabled / 2=unkn
 | プロファイル | 含まれる機能 | 用途 |
 |---|---|---|
 | `minimal` | `sanitize_check`, `task_store` | 公開前検査とタスク保存だけの最小構成 |
-| `core` | `minimal` + `todo`, `event_inbox`, `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch`, `verify_thread`, `capacity`, `stats` | T3 監視・受信箱・plugin wake までの標準構成（Discord profile / tailnet forward / secret-drop / inmu-route なし） |
-| `full` | 全 17 機能 | 全機能を有効化（opt-in の `secret_drop` / `inmu_route` も含む） |
+| `core` | `minimal` + `todo`, `event_inbox`, `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch`, `verify_thread`, `capacity`, `stats`, `mcp_server` | T3 監視・受信箱・plugin wake・MCP stdio サーバーまでの標準構成（Discord profile / tailnet forward / secret-drop / inmu-route なし） |
+| `full` | 全 18 機能 | 全機能を有効化（opt-in の `secret_drop` / `inmu_route` も含む） |
 
 ### 公開機能一覧（概要）
 
@@ -58,7 +58,7 @@ muse-ops features is-enabled capacity     # exit 0=enabled / 1=disabled / 2=unkn
 | watcher | `thread_watch`, `thread_watch_auto`, `thread_watch_gc`, `inbox_wake`, `error_watch`, `service_watch` | `thread-watch*` / `error-watch` / `service-watch`、plugin フック、cron ラッパー |
 | verification | `verify_thread`, `sanitize_check` | `verify-thread` / `sanitize-check` |
 | operations | `capacity`, `stats` | `capacity` / `stats` |
-| integration | `discord_profile`, `tailnet_forward`, `secret_drop`（既定無効）, `inmu_route`（既定無効） | `discord-profile` + hook、`tailnet-forward` + systemd 例、`secret-drop`、`inmu-route` |
+| integration | `discord_profile`, `tailnet_forward`, `mcp_server`, `secret_drop`（既定無効）, `inmu_route`（既定無効） | `discord-profile` + hook、`tailnet-forward` + systemd 例、`mcp`、`secret-drop`、`inmu-route` |
 
 ### 無効化時の挙動
 
@@ -91,7 +91,7 @@ scripts/install-t3-thread-watch-plugin.sh install
 ```
 Cargo.toml / Cargo.lock              Rust crate（バイナリ名 muse-ops）
 src/                                 Rust 実装（機能カタログ/トグルは src/features.rs）
-tests/                               結合テスト（cli.rs / features.rs / secret_drop.rs / inmu_route.rs / discord_profile.rs / todo.rs / task_store.rs / error_watch.rs 他）
+tests/                               結合テスト（cli.rs / features.rs / mcp.rs / secret_drop.rs / inmu_route.rs / discord_profile.rs / todo.rs / task_store.rs / error_watch.rs 他）
 tests/plugin/                        plugin / hook の Python 単体テスト
 scripts/muse-ops-thread-watch.sh     Hermes cron 用の薄いラッパー（features 尊重）
 scripts/muse-ops-service-watch.sh    Hermes cron 用の薄いラッパー（features 尊重）
@@ -132,7 +132,7 @@ install -Dm755 target/release/muse-ops ~/.local/bin/muse-ops
 1. **CLI 引数**（例: `--health-url`, `--state-dir`, `--hermes-home`, `--features-file`）
 2. **プロセス環境変数**（例: `T3_HEALTH_URL`, `STATE_DIR`, `HERMES_HOME`, `MUSE_OPS_FEATURES_FILE`）
 3. **`$HERMES_ENV_PATH`（既定 `$HERMES_HOME/.env`）** — `discord-profile` のシークレット（`DISCORD_BOT_TOKEN`, `OPENCODE_GO_API_KEY`）のみフォールバック参照
-4. **組み込み既定値**（パス系は `HERMES_HOME` の値を基準に展開。機能設定は `~/.config/muse-ops/features.json`、無ければ既存 15 機能は有効・新規 `secret_drop` / `inmu_route` は無効）
+4. **組み込み既定値**（パス系は `HERMES_HOME` の値を基準に展開。機能設定は `~/.config/muse-ops/features.json`、無ければ既定 16 機能は有効・新規 `secret_drop` / `inmu_route` は無効）
 
 各サブコマンドの CLI 引数は `muse-ops <subcommand> --help` で確認できます。
 
@@ -657,7 +657,7 @@ T3 state DB のアクティブスレッド・稼働中サブエージェント�
 
 ### `muse-ops inmu-route`（inmu 応答ルーター）
 
-inmu 応答用の Engramer メモリ（JSON）と、下ネタ/性的/雑談用のローカル LLM（llama.cpp OpenAI 互換 server、既定 `http://127.0.0.1:8123` / `gemma4-atmos-sft`）をルーティングする純 Rust サブコマンドです。入力プロンプトを chat テンプレートに載せてトークン化し、メモリの最長 suffix lookup がヒットすれば貪欲生成で即答（`route=engramer`）、未ヒットなら `/v1/chat/completions` へフォールバック（`route=gay`）します。Python 実行時依存はありません。
+定型フレーズ応答用の Engramer メモリ（JSON）と、一般雑談・ロールプレイ応答用のローカル LLM（llama.cpp OpenAI 互換 server、既定 `http://127.0.0.1:8123` / `gemma4-atmos-sft`）を分離ルーティングする純 Rust サブコマンドです。サブコマンド名 `inmu-route`、機能 ID `inmu_route`、`--mode gay`、JSON の `route: "gay"` / `fallback_reason: "mode_gay"` は後方互換のための識別子で、`gay` はフォールバック LLM 強制モードを指します。入力プロンプトを chat テンプレートに載せてトークン化し、メモリの最長 suffix lookup がヒットすれば貪欲生成で即答（`route=engramer`）、未ヒットなら `/v1/chat/completions` へフォールバック（`route=gay`）します。Python 実行時依存はありません。
 
 ```bash
 # メモリとトークナイザを既定ディレクトリへ配置
@@ -688,6 +688,53 @@ cargo run --quiet -- sanitize-check --root . --include-untracked --json
 
 - プレースホルダ表記（`<DISCORD_CHAT_ID>`, `<DISCORD_USER_ID>`, `~/project/...`, `/home/<user>/...`, `<tailnet-ipv4>` 等）は許可されます。
 - `Cargo.lock` のチェックサム等は誤検知しないよう snowflake 検査から除外しています。
+
+### `muse-ops mcp`（MCP stdio サーバー）
+
+`muse-ops mcp` は newline-delimited JSON-RPC 2.0（1 行 1 メッセージ）の MCP stdio サーバーを起動し、Haribote Muse の運用ツールを `muse_*` 名で公開します。stdout には JSON-RPC レスポンス／通知だけを書き、ログやエラーは stderr に出します。
+
+```bash
+muse-ops mcp [--read-only] [--allow-tools a,b] \
+  [--tasks-dir <path>] [--todo-file <path>] [--events-file <path>] [--hermes-home <path>]
+```
+
+| オプション | 説明 |
+|---|---|
+| `--read-only` | 書き込み系ツールを `tools/list` に出さず、`tools/call` でも拒否する（推奨） |
+| `--allow-tools <comma-separated>` | 指定したツールだけを公開する（`--enable-tool <name>` はエイリアス。複数指定可） |
+| `--tasks-dir` / `--todo-file` / `--events-file` / `--hermes-home` | 各データのパス上書き（省略時は環境変数・既定パス） |
+
+公開ツール（10 本）:
+
+| ツール名 | 種別 | 説明 |
+|---|---|---|
+| `muse_todo_list` | read | 手動 TODO 一覧（status / project 部分一致 / includeArchived） |
+| `muse_tasks_list` | read | task_store のタスク一覧（status / source / project / limit / includeArchived） |
+| `muse_task_get` | read | タスク詳細、artifacts、直近ログ、brief 先頭 32KB |
+| `muse_inbox_list` | read | 完了イベント受信箱一覧（state / status / limit） |
+| `muse_cron_list` | read | `<hermes_home>/cron/jobs.json` の cron 一覧（includeDisabled / enabledOnly） |
+| `muse_todo_create` | write | 手動タスク作成（task_store + legacy `todo.json` ミラー） |
+| `muse_todo_update` | write | 手動タスクの status / note 更新（ミラー反映） |
+| `muse_task_note` | write | タスクの note 追記・更新 |
+| `muse_inbox_verify` | write | 実物確認済みイベントを verified にする（実物を確認してから呼ぶ） |
+| `muse_inbox_dismiss` | write | イベントを理由付きで dismissed にする |
+
+登録例（MCP クライアントの stdio サーバー設定。`command` は PATH 上の `muse-ops` かインストール先バイナリへのパスに置き換える）:
+
+```json
+{
+  "mcpServers": {
+    "muse-ops": {
+      "command": "muse-ops",
+      "args": ["mcp", "--read-only"]
+    }
+  }
+}
+```
+
+- T3 Code の環境 MCP に登録する場合も同じ `command` / `args` を指定します。書き込みが必要な場合のみ `--read-only` を外し、`--allow-tools` で必要なツールだけに絞ってください。
+- Pi ハーネス経由で使う場合は、Pi 側の MCP 設定（`~/.pi/agent/mcp.json`）への登録も別途必要です。
+- 機能トグル: `mcp_server`（既定有効、`task_store` に依存）。無効時は `muse-ops mcp` が exit 3 になります。
 
 ### 統合ブランチ（P0/P1）の live 導入手順とロールバック
 

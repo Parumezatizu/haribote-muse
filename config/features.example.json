@@ -18,6 +18,7 @@
     "tailnet_forward": true,
     "secret_drop": true,
     "inmu_route": true,
-    "sanitize_check": true
+    "sanitize_check": true,
+    "mcp_server": true
   }
 }

@@ -4,6 +4,7 @@ mod error_watch;
 mod events;
 mod features;
 mod inmu_route;
+mod mcp;
 mod sanitize_check;
 mod secret_drop;
 mod service_watch;
@@ -95,6 +96,9 @@ enum Commands {
     /// Route inmu prompts to Engramer memory or a llama.cpp fallback server
     #[command(name = "inmu-route")]
     InmuRoute(inmu_route::Args),
+    /// Run the MCP stdio server exposing muse_* operational tools
+    #[command(name = "mcp")]
+    Mcp(mcp::Args),
 }
 
 fn gate(cli_features_file: Option<&str>, feature_id: &str) -> Result<(), ExitCode> {
@@ -203,6 +207,10 @@ async fn main() -> ExitCode {
         Commands::InmuRoute(args) => {
             gate_cmd!("inmu-route");
             inmu_route::run(&args)
+        }
+        Commands::Mcp(args) => {
+            gate_cmd!("mcp");
+            mcp::run(&args)
         }
     };
     ExitCode::from(code as u8)

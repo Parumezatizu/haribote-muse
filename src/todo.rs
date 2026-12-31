@@ -519,6 +519,63 @@ pub(crate) fn valid_manual_status(status: &str) -> bool {
     matches!(status, "backlog" | "active" | "waiting" | "blocked" | "done")
 }
 
+/// Compatibility mirror helpers for non-printing callers (e.g. the MCP server).
+/// These keep legacy todo.json in sync with the task_store without writing to stdout.
+pub(crate) fn mirror_add_manual_task(
+    path: &Path,
+    task: &task_store::TaskRecord,
+) -> Result<bool, String> {
+    with_file_lock(path, || {
+        let mut store = load_manual_store(path)?;
+        if store.tasks.iter().any(|t| t.id == task.id) {
+            return Ok(false);
+        }
+        store.tasks.push(Task {
+            id: task.id.clone(),
+            title: task.title.clone(),
+            project: if task.project.trim().is_empty() {
+                "general".to_string()
+            } else {
+                task.project.clone()
+            },
+            status: task.status.clone(),
+            owner: task.owner.clone(),
+            note: task.note.clone(),
+            link: task.links.first().cloned().unwrap_or_default(),
+            updated_at: task.updated_at.clone(),
+        });
+        save_manual_store(path, &store)?;
+        Ok(true)
+    })
+}
+
+pub(crate) fn mirror_update_manual_task(
+    path: &Path,
+    id: &str,
+    status: Option<&str>,
+    note: Option<&str>,
+    updated_at: &str,
+) -> Result<bool, String> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    with_file_lock(path, || {
+        let mut store = load_manual_store(path)?;
+        let Some(task) = store.tasks.iter_mut().find(|t| t.id == id) else {
+            return Ok(false);
+        };
+        if let Some(status) = status {
+            task.status = status.to_string();
+        }
+        if let Some(note) = note {
+            task.note = note.to_string();
+        }
+        task.updated_at = updated_at.to_string();
+        save_manual_store(path, &store)?;
+        Ok(true)
+    })
+}
+
 fn generate_task_id(existing: &[Task]) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

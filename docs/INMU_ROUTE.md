@@ -1,9 +1,10 @@
 # `muse-ops inmu-route`（inmu ルーター）
 
-日本語プロンプトを **Engramer メモリ**（純 Rust 実装）で解決し、メモリに登録された inmu 応答ならサーバー無しで即答、未登録・一般発話なら **llama.cpp OpenAI 互換サーバー**（例: `gemma4-atmos-sft`）へフォールバックするサブコマンドです。
+日本語プロンプトを **Engramer メモリ**（純 Rust 実装）で解決し、メモリに登録された定型フレーズならサーバー無しで即答、未登録・一般発話なら **llama.cpp OpenAI 互換サーバー**（例: `gemma4-atmos-sft`）へフォールバックするサブコマンドです。定型フレーズ応答用の Engramer メモリと、一般雑談・ロールプレイ応答用のローカル LLM フォールバックを分離ルーティングします。
 
-- 下ネタ/性的発言 → ローカル LLM（`gemma-4-12B-gay` 系、`gemma4-atmos-sft`）
-- inmu 発言 → Engramer 外付けメモリ
+- 一般雑談・未登録フレーズ → ローカル LLM フォールバック（例: `gemma4-atmos-sft`）
+- メモリ登録済みの定型フレーズ → Engramer 外付けメモリ
+- 命名について: サブコマンド名 `inmu-route`、機能 ID `inmu_route`、`--mode gay`、JSON の `route: "gay"` / `fallback_reason: "mode_gay"` は既存スクリプト・テストとの後方互換のための識別子です。`gay` はフォールバック LLM 強制モードの識別子を意味します。
 - 学習で混ぜず、実行時のルーティングだけで分離する
 - 本番バイナリは Rust のみで動作（Python 実行時依存なし、メモリは事前エクスポート済み JSON を読む）
 
@@ -127,7 +128,7 @@ muse-ops inmu-route ask "114514の読み方教えて" --verbose --json
 ```bash
 llama-server \
   -m /path/to/gemma-4-12b-q8.gguf \
-  --lora /path/to/gemma4-gay-official-lora.gguf \
+  --lora /path/to/style-lora.gguf \
   --alias gemma4-atmos-sft \
   --host 127.0.0.1 --port 8123
 ```

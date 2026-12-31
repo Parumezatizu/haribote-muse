@@ -4,6 +4,21 @@
 
 機能の詳細は [`docs/FEATURES.md`](docs/FEATURES.md)、公開前の検証項目と実測結果は [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md) を参照してください。
 
+## 2026-12-31 (JST) — `muse-ops mcp` 追加・公開準備
+
+### Added
+
+- `muse-ops mcp` — MCP stdio サーバー（機能 ID `mcp_server`）
+  - TODO・タスク永続ストア・完了受信箱・Hermes cron 状態を MCP ツールとして公開し、JSON-RPC over stdio で応答（`src/mcp.rs`, `tests/mcp.rs`）。
+  - `--read-only`（読み取り専用モード）、`--allow-tools`（`--enable-tool` エイリアス）で公開ツールを制限可能。
+  - 機能トグル `mcp_server` は既定有効（`task_store` に依存）。`config/features.example.json` は全 18 機能を有効化する構成に更新。
+
+### Changed
+
+- 機能カタログを全 18 機能に更新（`mcp_server` 追加に伴う `README.md` / `docs/FEATURES.md` / `config/features.example.json` の整合）。
+- `inmu-route` 関連ドキュメント・ヘルプ文言の表現を公開向けに中立化（CLI 識別子 `inmu-route` / `inmu_route` / `--mode gay` と JSON フィールド値は後方互換のため維持）。
+- MIT `LICENSE` を追加し、GitHub Actions CI（`cargo test` / Python plugin unittest / `sanitize-check`）を `.github/workflows/ci.yml` に追加。
+
 ## 2026-12-28 (JST) — `a6a9c40`, `ff69e17`, `324527c`, `7145c5c`（master 統合）
 
 ### Added
